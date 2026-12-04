@@ -71,7 +71,9 @@ Mia speaks WhatsApp via Meta's Cloud API.
    - `WHATSAPP_VERIFY_TOKEN` — any string you choose
    - `WHATSAPP_TOKEN` — Graph API access token
    - `WHATSAPP_PHONE_NUMBER_ID` — the sending number's ID
-   - `WHATSAPP_APP_SECRET` *(optional)* — enables request signature verification
+   - `WHATSAPP_APP_SECRET` — the Meta app secret (App settings → Basic); every
+     inbound POST must carry a matching `X-Hub-Signature-256`. Without it the
+     webhook rejects all inbound messages.
 3. Under **WhatsApp → Configuration**, set the webhook:
    - **Callback URL:** `https://<your-host>/webhook/whatsapp`
    - **Verify token:** same value as `WHATSAPP_VERIFY_TOKEN`
@@ -97,7 +99,7 @@ phone number so each contact keeps its own conversation context.
 | `WHATSAPP_VERIFY_TOKEN`    | _(none)_           | Matches the verify token in Meta's webhook config.             |
 | `WHATSAPP_TOKEN`           | _(none)_           | Graph API access token for sending messages.                   |
 | `WHATSAPP_PHONE_NUMBER_ID` | _(none)_           | The sending phone number's ID.                                 |
-| `WHATSAPP_APP_SECRET`      | _(none)_           | Optional — enables `X-Hub-Signature-256` verification.         |
+| `WHATSAPP_APP_SECRET`      | _(none)_           | Required — verifies `X-Hub-Signature-256`; unset rejects all inbound posts. |
 | `WHATSAPP_API_VERSION`     | `v21.0`            | Graph API version.                                             |
 
 ## אחסון שיחות (Conversation storage)
