@@ -91,6 +91,10 @@ phone number so each contact keeps its own conversation context.
 | `ANTHROPIC_API_KEY`        | _(none)_           | Enables Claude-powered replies.                                |
 | `MIA_MODEL`                | `claude-opus-4-8`  | Model that powers Mia (`claude-haiku-4-5` is cheaper/faster).  |
 | `MIA_BUSINESS`             | `החברה`            | Business name Mia represents (used in her prompt).             |
+| `MIA_LIMIT_PER_CLIENT_PER_MINUTE` | `3`         | Claude calls per client (socket address, or verified WhatsApp sender) per 60 s. Over the limit `/webhook` returns 429. |
+| `MIA_LIMIT_GLOBAL_PER_MINUTE` | `5`             | Claude calls per process per 60 s, across all clients.         |
+| `MIA_LIMIT_GLOBAL_PER_DAY` | `5`                | Claude calls per process per UTC day — the daily spend cap. Raise it to your expected traffic. |
+| `MIA_MAX_MESSAGE_CHARS`    | `4096`             | Longest accepted chat message (`/webhook` returns 413 beyond it). |
 | `PORT`                     | `3000`             | Port the server listens on.                                    |
 | `DATABASE_URL`             | _(none)_           | Postgres connection string. Set → persistent history; unset → in-memory. |
 | `PGSSL`                    | _(none)_           | `true` for managed Postgres that requires SSL.                 |
@@ -115,8 +119,10 @@ process recycles.
 
 The `/webhook` endpoint is channel-agnostic — `{ message, sessionId }` in,
 `{ reply }` out. To add Telegram or another channel, translate inbound messages
-into that shape, call `generateReply(store, sessionId, message)` from `agent.js`,
-and send the reply back — exactly as `whatsapp.js` does.
+into that shape, call `generateReply(store, sessionId, message, { clientKey })`
+from `agent.js`, and send the reply back — exactly as `whatsapp.js` does.
+`clientKey` must be something the caller cannot choose freely (a socket address
+or a signature-verified sender), since it is the key of the per-client spend limit.
 
 ## הערות (Notes)
 
