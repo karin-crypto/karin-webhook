@@ -114,6 +114,15 @@ function validateIsraeliId(raw) {
   return sum % 10 === 0;
 }
 
+// Demo login texts DEV_TEST_PHONE for any valid ID. It must be switched on
+// explicitly, needs a test phone, and never runs with a CRM or in production.
+function otpDemoMode() {
+  return !process.env.ROETO_API_URL
+    && process.env.OTP_DEMO_MODE === 'true'
+    && process.env.NODE_ENV !== 'production'
+    && Boolean(process.env.DEV_TEST_PHONE);
+}
+
 function maskPhone(phone) {
   const d = String(phone).replace(/\D/g, '');
   if (d.length < 6) return '***';
@@ -235,24 +244,24 @@ app.post('/api/auth/request-otp', async (req, res) => {
     return res.status(429).json({ ok: false, error: 'ניסיונות רבים מדי. נסי שוב בעוד 15 דקות.' });
   }
 
+  const notFound = () =>
+    res.status(404).json({ ok: false, error: 'לא נמצא לקוח עם תעודת זהות זו במערכת.' });
+
   try {
     let phone, clientName, clientData;
 
-    const client = await fetchRoetoClient(raw);
-
-    if (client === null && (process.env.ROETO_API_URL && process.env.ROETO_API_KEY)) {
-      return res.status(404).json({ ok: false, error: 'לא נמצא לקוח עם תעודת זהות זו במערכת.' });
-    }
-
-    if (client) {
+    if (process.env.ROETO_API_URL) {
+      const client = await fetchRoetoClient(raw);
+      if (!client) return notFound();
       phone      = client.phone;
       clientName = client.name;
       clientData = client;
-    } else {
-      // Roeto not configured → dev/demo mode
-      phone      = process.env.DEV_TEST_PHONE || '0501234567';
+    } else if (otpDemoMode()) {
+      phone      = process.env.DEV_TEST_PHONE;
       clientName = 'לקוח/ה יקר/ה';
       clientData = null;
+    } else {
+      return notFound();
     }
 
     if (!phone) {
@@ -409,7 +418,11 @@ setInterval(() => {
 
 const server = app.listen(PORT, '0.0.0.0', () => {
   console.log(`Server running on port ${PORT}`);
-  if (!process.env.ROETO_API_URL) console.warn('⚠  ROETO_API_URL not set – Roeto integration disabled (dev/demo mode)');
+  if (!process.env.ROETO_API_URL) {
+    console.warn(otpDemoMode()
+      ? '⚠  ROETO_API_URL not set – client login in demo mode (codes go to DEV_TEST_PHONE)'
+      : '⚠  ROETO_API_URL not set – client login disabled (set OTP_DEMO_MODE=true and DEV_TEST_PHONE for local demo)');
+  }
   if (!twilioClient)              console.warn('⚠  Twilio not configured – OTP codes printed to console');
   console.log(
     `Mia: Claude ${claudeEnabled ? 'enabled' : 'disabled (rule-based fallback)'} | ` +
