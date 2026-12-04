@@ -95,10 +95,15 @@ function formatPhoneIL(phone) {
 const otpStore     = new Map(); // idNumber -> { otp, expires, phone, clientName, clientData }
 const sessionStore = new Map(); // token    -> { idNumber, expires, clientName, clientData }
 const rateMap      = new Map(); // idNumber -> [timestamps]
+const failMap      = new Map(); // idNumber -> [timestamps of wrong codes]
 
 const OTP_TTL_MS     = (parseInt(process.env.OTP_EXPIRY_MINUTES) || 10) * 60 * 1000;
 const SESSION_TTL_MS = 4 * 60 * 60 * 1000;
 const OTP_MAX_TRIES  = 3;  // per 15 minutes per ID
+// Wrong codes per ID per window, across every code issued in it. Not reset by
+// request-otp, otherwise each new code would bring a fresh set of guesses.
+const OTP_MAX_MISSES = 5;
+const OTP_LOCK_MS    = 15 * 60 * 1000;
 
 function genOTP()  { return (100000 + crypto.randomInt(900000)).toString(); }
 
@@ -127,6 +132,23 @@ function isRateLimited(id) {
   if (ts.length >= OTP_MAX_TRIES) return true;
   ts.push(now);
   return false;
+}
+
+function recentFailures(id) {
+  const now = Date.now();
+  const ts = (failMap.get(id) || []).filter(t => now - t < OTP_LOCK_MS);
+  if (ts.length) failMap.set(id, ts); else failMap.delete(id);
+  return ts;
+}
+
+function isVerifyLocked(id) {
+  return recentFailures(id).length >= OTP_MAX_MISSES;
+}
+
+function otpMatches(expected, given) {
+  const a = crypto.createHash('sha256').update(String(expected)).digest();
+  const b = crypto.createHash('sha256').update(String(given)).digest();
+  return crypto.timingSafeEqual(a, b);
 }
 
 function getSession(req) {
@@ -231,7 +253,7 @@ app.post('/api/auth/request-otp', async (req, res) => {
     return res.status(400).json({ ok: false, error: 'מספר תעודת זהות לא תקין' });
   }
 
-  if (isRateLimited(raw)) {
+  if (isVerifyLocked(raw) || isRateLimited(raw)) {
     return res.status(429).json({ ok: false, error: 'ניסיונות רבים מדי. נסי שוב בעוד 15 דקות.' });
   }
 
@@ -280,12 +302,33 @@ app.post('/api/auth/verify-otp', (req, res) => {
   const raw = String(req.body.id_number || '').replace(/\D/g, '').padStart(9, '0');
   const otp = String(req.body.otp || '').trim();
 
+  // Everything from the lock check to deleting the code runs synchronously, so
+  // concurrent guesses cannot all pass the lock check before one is counted.
+  if (isVerifyLocked(raw)) {
+    otpStore.delete(raw);
+    return res.status(429).json({ ok: false, error: 'ניסיונות רבים מדי. נסי שוב בעוד 15 דקות.' });
+  }
+
   const record = otpStore.get(raw);
   if (!record)                    return res.status(401).json({ ok: false, error: 'לא נשלח קוד. בקשי קוד חדש.' });
   if (Date.now() > record.expires){ otpStore.delete(raw); return res.status(401).json({ ok: false, error: 'הקוד פג תוקף. בקשי קוד חדש.' }); }
-  if (record.otp !== otp)         return res.status(401).json({ ok: false, error: 'קוד שגוי. נסי שוב.' });
+
+  if (!otpMatches(record.otp, otp)) {
+    const fails = recentFailures(raw);
+    fails.push(Date.now());
+    failMap.set(raw, fails);
+    if (fails.length >= OTP_MAX_MISSES) {
+      otpStore.delete(raw);
+      console.warn(`verify-otp: ID ${raw.slice(-3).padStart(9, '*')} locked after ${fails.length} wrong codes`);
+      sendSMS(record.phone, 'קרן קרן פיננסים | זוהו מספר ניסיונות כניסה שגויים לפורטל עם תעודת הזהות שלך. הכניסה נחסמה זמנית. אם לא את/ה ניסית להיכנס, פני אלינו.')
+        .catch(err => console.error('verify-otp alert:', err.message));
+      return res.status(429).json({ ok: false, error: 'ניסיונות רבים מדי. נסי שוב בעוד 15 דקות.' });
+    }
+    return res.status(401).json({ ok: false, error: 'קוד שגוי. נסי שוב.' });
+  }
 
   otpStore.delete(raw);
+  failMap.delete(raw);
 
   const token = crypto.randomBytes(32).toString('hex');
   sessionStore.set(token, {
@@ -405,6 +448,7 @@ setInterval(() => {
   const now = Date.now();
   for (const [k, v] of otpStore)     if (now > v.expires) otpStore.delete(k);
   for (const [k, v] of sessionStore) if (now > v.expires) sessionStore.delete(k);
+  for (const k of failMap.keys())    recentFailures(k);
 }, 5 * 60 * 1000);
 
 const server = app.listen(PORT, '0.0.0.0', () => {
