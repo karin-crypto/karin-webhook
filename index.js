@@ -4,7 +4,8 @@ const fs      = require('fs');
 const crypto  = require('crypto');
 
 const { createStore }   = require('./store');
-const { generateReply, MIA_MODEL, claudeEnabled } = require('./agent');
+const { generateReply, BudgetExceededError, MessageTooLongError, MIA_MODEL, claudeEnabled } = require('./agent');
+const { socketClientKey } = require('./mia-budget');
 const { registerWhatsApp, whatsappConfigured }    = require('./whatsapp');
 const { createOfekRouter } = require('./ofek/routes');
 const { createLedger }     = require('./ofek/ledger');
@@ -370,9 +371,16 @@ app.post('/webhook', async (req, res) => {
       (req.body && req.body.sessionId) ||
       `sess_${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
 
-    const reply = await generateReply(miaStore, sessionId, message);
+    const reply = await generateReply(miaStore, sessionId, message, { clientKey: socketClientKey(req) });
     res.json({ reply, sessionId });
   } catch (err) {
+    if (err instanceof BudgetExceededError) {
+      res.set('Retry-After', String(err.retryAfterSeconds));
+      return res.status(429).json({ error: 'Too many messages. Please try again later.' });
+    }
+    if (err instanceof MessageTooLongError) {
+      return res.status(413).json({ error: `Message is longer than ${err.limit} characters.` });
+    }
     console.error('Unexpected error in /webhook:', err);
     res.status(500).json({ error: 'Internal server error.' });
   }

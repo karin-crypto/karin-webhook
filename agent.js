@@ -3,12 +3,13 @@
 /**
  * Mia's reply engine — shared by every channel (generic webhook, WhatsApp, …).
  *
- * generateReply(store, sessionId, message) appends the user turn, builds a
+ * generateReply(store, sessionId, message, { clientKey }) appends the user turn, builds a
  * reply (Claude when ANTHROPIC_API_KEY is set, else a rule-based Hebrew
  * fallback), persists the assistant turn, and returns the reply text.
  */
 
 const Anthropic = require("@anthropic-ai/sdk");
+const { createBudget, BudgetExceededError, positiveInt } = require("./mia-budget");
 
 const {
   ANTHROPIC_API_KEY,
@@ -37,6 +38,18 @@ const SYSTEM_PROMPT = `את מיה, נציגת שירות לקוחות וירט�
 עני תמיד עם התשובה הסופית בלבד, ללא חשיבה גלויה או הסברים על תהליך החשיבה שלך.`;
 
 const client = ANTHROPIC_API_KEY ? new Anthropic({ apiKey: ANTHROPIC_API_KEY }) : null;
+const budget = createBudget();
+
+// Every stored message is resent as input on later calls in the session.
+const MIA_MAX_MESSAGE_CHARS = positiveInt(process.env.MIA_MAX_MESSAGE_CHARS, 4096);
+
+class MessageTooLongError extends Error {
+  constructor(limit) {
+    super(`Message longer than ${limit} characters`);
+    this.name = "MessageTooLongError";
+    this.limit = limit;
+  }
+}
 
 async function claudeReply(history) {
   const response = await client.messages.create({
@@ -81,7 +94,18 @@ function fallbackReply(message) {
   return "תודה על פנייתך! אני מיה ואשמח לעזור. תוכל לפרט קצת יותר כדי שאוכל לסייע בצורה הטובה ביותר?";
 }
 
-async function generateReply(store, sessionId, message) {
+/**
+ * clientKey identifies who pays for this call in the spend budget (see
+ * mia-budget.js). When Claude is enabled the slot is reserved before the
+ * message is stored, so a refused message never enters the conversation.
+ * Throws BudgetExceededError or MessageTooLongError when refused.
+ */
+async function generateReply(store, sessionId, message, { clientKey } = {}) {
+  if (typeof message !== "string" || message.length > MIA_MAX_MESSAGE_CHARS) {
+    throw new MessageTooLongError(MIA_MAX_MESSAGE_CHARS);
+  }
+  if (client) budget.reserve(clientKey);
+
   await store.append(sessionId, [{ role: "user", content: message }]);
   const history = await store.getHistory(sessionId);
 
@@ -101,4 +125,10 @@ async function generateReply(store, sessionId, message) {
   return reply;
 }
 
-module.exports = { generateReply, MIA_MODEL, claudeEnabled: Boolean(client) };
+module.exports = {
+  generateReply,
+  BudgetExceededError,
+  MessageTooLongError,
+  MIA_MODEL,
+  claudeEnabled: Boolean(client),
+};
