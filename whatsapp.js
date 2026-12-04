@@ -23,6 +23,7 @@
 
 const crypto = require("crypto");
 const { generateReply } = require("./agent");
+const { scopedStore } = require("./store");
 
 const {
   WHATSAPP_VERIFY_TOKEN,
@@ -89,6 +90,9 @@ async function sendWhatsAppText(to, text) {
 }
 
 function registerWhatsApp(app, store) {
+  // Only this signature-checked route can address WhatsApp threads.
+  const threads = scopedStore(store, "whatsapp:");
+
   // 1. Verification handshake
   app.get("/webhook/whatsapp", (req, res) => {
     const mode = req.query["hub.mode"];
@@ -115,7 +119,7 @@ function registerWhatsApp(app, store) {
       const text = msg.text?.body;
       if (!from || !text) return;
 
-      const reply = await generateReply(store, `wa_${from}`, text);
+      const reply = await generateReply(threads, String(from), text);
       await sendWhatsAppText(from, reply);
     } catch (err) {
       console.error("WhatsApp handler error:", err);

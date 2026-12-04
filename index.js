@@ -3,7 +3,7 @@ const path    = require('path');
 const fs      = require('fs');
 const crypto  = require('crypto');
 
-const { createStore }   = require('./store');
+const { createStore, scopedStore } = require('./store');
 const { generateReply, MIA_MODEL, claudeEnabled } = require('./agent');
 const { registerWhatsApp, whatsappConfigured }    = require('./whatsapp');
 const { createOfekRouter } = require('./ofek/routes');
@@ -14,6 +14,7 @@ const PORT = process.env.PORT || 3000;
 const WA_NUMBER = '972502423356';
 
 const miaStore = createStore();
+const webChatStore = scopedStore(miaStore, 'web:');
 
 // rawBody is needed by the WhatsApp channel to verify X-Hub-Signature-256.
 const jsonDefault = express.json({ verify: (req, _res, buf) => { req.rawBody = buf; } });
@@ -360,17 +361,29 @@ app.get('/api/inquiries', (req, res) => {
    MIA – AI CUSTOMER SERVICE AGENT
    Chat page: /mia.html | Generic webhook + WhatsApp channel
    ======================== */
+// Web chat session ids are bearer tokens minted here; the store is keyed by
+// their hash so the table never holds a usable token.
+const WEB_SESSION_ID = /^[A-Za-z0-9_-]{43}$/;
+const webThreadKey = (sessionId) => crypto.createHash('sha256').update(sessionId).digest('hex');
+
+async function resolveWebSession(given) {
+  if (typeof given === 'string' && WEB_SESSION_ID.test(given)) {
+    const threadKey = webThreadKey(given);
+    if ((await webChatStore.getHistory(threadKey)).length > 0) return { sessionId: given, threadKey };
+  }
+  const sessionId = crypto.randomBytes(32).toString('base64url');
+  return { sessionId, threadKey: webThreadKey(sessionId) };
+}
+
 app.post('/webhook', async (req, res) => {
   try {
     const message = req.body && req.body.message;
     if (!message || typeof message !== 'string') {
       return res.status(400).json({ error: "Missing 'message' (string) in request body." });
     }
-    const sessionId =
-      (req.body && req.body.sessionId) ||
-      `sess_${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
+    const { sessionId, threadKey } = await resolveWebSession(req.body.sessionId);
 
-    const reply = await generateReply(miaStore, sessionId, message);
+    const reply = await generateReply(webChatStore, threadKey, message);
     res.json({ reply, sessionId });
   } catch (err) {
     console.error('Unexpected error in /webhook:', err);
