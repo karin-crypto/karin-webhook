@@ -102,4 +102,23 @@ function createStore() {
   return createMemoryStore();
 }
 
-module.exports = { createStore, MAX_TURNS };
+/**
+ * A view of `store` that can only address keys starting with `namespace`.
+ * Each channel gets its own view, so an id supplied through one channel can
+ * never name a conversation that belongs to another.
+ */
+function scopedStore(store, namespace) {
+  if (!/^[a-z]+:$/.test(namespace)) throw new Error(`invalid store namespace: ${namespace}`);
+  const key = (sessionId) => {
+    if (typeof sessionId !== "string" || !sessionId) throw new Error("sessionId must be a non-empty string");
+    return namespace + sessionId;
+  };
+  return {
+    kind: store.kind,
+    getHistory: (sessionId) => store.getHistory(key(sessionId)),
+    append: (sessionId, messages) => store.append(key(sessionId), messages),
+    async close() {},
+  };
+}
+
+module.exports = { createStore, scopedStore, MAX_TURNS };
