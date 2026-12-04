@@ -35,12 +35,11 @@ function createMemoryStore() {
 
 function createPostgresStore(databaseUrl) {
   const { Pool } = require("pg");
+  const { pgSslOptions } = require("./pg-ssl");
 
-  const useSsl =
-    /sslmode=require/.test(databaseUrl) || process.env.PGSSL === "true";
   const pool = new Pool({
     connectionString: databaseUrl,
-    ssl: useSsl ? { rejectUnauthorized: false } : undefined,
+    ssl: pgSslOptions(databaseUrl),
   });
 
   const ready = (async () => {
