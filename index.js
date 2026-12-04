@@ -2,8 +2,9 @@ const express = require('express');
 const path    = require('path');
 const fs      = require('fs');
 const crypto  = require('crypto');
+const net     = require('net');
 
-const { createStore }   = require('./store');
+const { createStore, MAX_MESSAGE_CHARS, MAX_SESSION_ID_CHARS } = require('./store');
 const { generateReply, MIA_MODEL, claudeEnabled } = require('./agent');
 const { registerWhatsApp, whatsappConfigured }    = require('./whatsapp');
 const { createOfekRouter } = require('./ofek/routes');
@@ -360,15 +361,66 @@ app.get('/api/inquiries', (req, res) => {
    MIA – AI CUSTOMER SERVICE AGENT
    Chat page: /mia.html | Generic webhook + WhatsApp channel
    ======================== */
+const NEW_SESSION_WINDOW_MS   = 10 * 60 * 1000;
+const MAX_NEW_SESSIONS_PER_IP = 32;
+const MAX_TRACKED_PEERS       = 4096;
+const newSessionsByPeer = new Map(); // peer -> { start, ids: Set<sessionId> } (oldest window first)
+
+// Set TRUST_PROXY_HOPS (e.g. 1 behind Railway's edge proxy) so req.ip is the
+// client address; otherwise it is the socket address and X-Forwarded-For is ignored.
+const trustProxyHops = parseInt(process.env.TRUST_PROXY_HOPS, 10);
+if (trustProxyHops > 0) app.set('trust proxy', trustProxyHops);
+
+// One IPv6 /64 is one peer: a single host usually controls the whole prefix.
+function peerKey(req) {
+  let addr = req.ip || req.socket.remoteAddress || '';
+  if (addr.startsWith('::ffff:') && net.isIPv4(addr.slice(7))) addr = addr.slice(7);
+  if (!net.isIPv6(addr)) return addr;
+  const [head, tail = ''] = addr.split('%')[0].split('::');
+  const left  = head ? head.split(':') : [];
+  const right = addr.includes('::') && tail ? tail.split(':') : [];
+  const groups = left.concat(Array(8 - left.length - right.length).fill('0'), right);
+  return groups.slice(0, 4).map(g => parseInt(g, 16).toString(16)).join(':') + '::/64';
+}
+
+// Synchronous check-and-reserve: parallel requests cannot all pass the check.
+function allowSession(peer, sessionId) {
+  const now = Date.now();
+  let entry = newSessionsByPeer.get(peer);
+  if (!entry || now - entry.start >= NEW_SESSION_WINDOW_MS) {
+    entry = { start: now, ids: new Set() };
+    newSessionsByPeer.delete(peer);
+    newSessionsByPeer.set(peer, entry);
+    while (newSessionsByPeer.size > MAX_TRACKED_PEERS) {
+      newSessionsByPeer.delete(newSessionsByPeer.keys().next().value);
+    }
+  }
+  if (entry.ids.has(sessionId)) return true;
+  if (entry.ids.size >= MAX_NEW_SESSIONS_PER_IP) return false;
+  entry.ids.add(sessionId);
+  return true;
+}
+
 app.post('/webhook', async (req, res) => {
   try {
     const message = req.body && req.body.message;
     if (!message || typeof message !== 'string') {
       return res.status(400).json({ error: "Missing 'message' (string) in request body." });
     }
+    if (message.length > MAX_MESSAGE_CHARS) {
+      return res.status(400).json({ error: `'message' is longer than ${MAX_MESSAGE_CHARS} characters.` });
+    }
+    const requested = req.body.sessionId;
+    if (requested !== undefined && requested !== null && requested !== '' &&
+        (typeof requested !== 'string' || requested.length > MAX_SESSION_ID_CHARS)) {
+      return res.status(400).json({ error: `'sessionId' must be a string of at most ${MAX_SESSION_ID_CHARS} characters.` });
+    }
     const sessionId =
-      (req.body && req.body.sessionId) ||
-      `sess_${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
+      requested || `sess_${crypto.randomBytes(12).toString('hex')}`;
+
+    if (!allowSession(peerKey(req), sessionId)) {
+      return res.status(429).json({ error: 'Too many new conversations. Please try again later.' });
+    }
 
     const reply = await generateReply(miaStore, sessionId, message);
     res.json({ reply, sessionId });
@@ -405,6 +457,7 @@ setInterval(() => {
   const now = Date.now();
   for (const [k, v] of otpStore)     if (now > v.expires) otpStore.delete(k);
   for (const [k, v] of sessionStore) if (now > v.expires) sessionStore.delete(k);
+  for (const [k, v] of newSessionsByPeer) if (now - v.start >= NEW_SESSION_WINDOW_MS) newSessionsByPeer.delete(k);
 }, 5 * 60 * 1000);
 
 const server = app.listen(PORT, '0.0.0.0', () => {

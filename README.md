@@ -99,10 +99,12 @@ phone number so each contact keeps its own conversation context.
 | `WHATSAPP_PHONE_NUMBER_ID` | _(none)_           | The sending phone number's ID.                                 |
 | `WHATSAPP_APP_SECRET`      | _(none)_           | Optional — enables `X-Hub-Signature-256` verification.         |
 | `WHATSAPP_API_VERSION`     | `v21.0`            | Graph API version.                                             |
+| `TRUST_PROXY_HOPS`         | _(none)_           | Number of reverse proxies in front of the app (`1` on Railway). Unset → the socket address is the client for `/webhook`'s new-session limit. |
 
 ## אחסון שיחות (Conversation storage)
 
-Conversation history (last 20 messages per session) is stored in:
+Conversation history (last 20 messages per session, at most 256 sessions — the
+least recently active session is dropped first) is stored in:
 
 - **Postgres** when `DATABASE_URL` is set — survives restarts and scales across
   instances. The `mia_messages` table is created automatically on startup.
@@ -110,6 +112,10 @@ Conversation history (last 20 messages per session) is stored in:
 
 For a hosted WhatsApp bot, set `DATABASE_URL` so context isn't lost when the
 process recycles.
+
+`POST /webhook` lets one client address (one IPv6 /64) start at most 32 new
+sessions per 10 minutes; further new sessions get HTTP 429, while messages on
+sessions it already started are still answered.
 
 ## חיבור לערוצים נוספים (Other channels)
 
