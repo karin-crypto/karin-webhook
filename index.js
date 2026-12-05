@@ -114,12 +114,6 @@ function validateIsraeliId(raw) {
   return sum % 10 === 0;
 }
 
-function maskPhone(phone) {
-  const d = String(phone).replace(/\D/g, '');
-  if (d.length < 6) return '***';
-  return d.slice(0, 3) + '-****' + d.slice(-2);
-}
-
 function isRateLimited(id) {
   const now = Date.now(), win = 15 * 60 * 1000;
   const ts = (rateMap.get(id) || []).filter(t => now - t < win);
@@ -158,6 +152,12 @@ function getSession(req) {
    ======================== */
 let _roetoToken = null; // { value, expiresAt }
 
+function roetoConfigured() {
+  return !!process.env.ROETO_API_URL && !!(
+    (process.env.ROETO_CLIENT_ID && process.env.ROETO_CLIENT_SECRET) || process.env.ROETO_API_KEY
+  );
+}
+
 async function getRoetoAccessToken() {
   if (_roetoToken && Date.now() < _roetoToken.expiresAt - 60000) {
     return _roetoToken.value;
@@ -183,17 +183,15 @@ async function getRoetoAccessToken() {
 }
 
 async function fetchRoetoClient(idNumber) {
+  if (!roetoConfigured()) return null; // dev mode – not configured
   const base = process.env.ROETO_API_URL;
-  if (!base) return null; // dev mode – not configured
 
   let authHeader;
   if (process.env.ROETO_CLIENT_ID && process.env.ROETO_CLIENT_SECRET) {
     const token = await getRoetoAccessToken();
     authHeader = `Bearer ${token}`;
-  } else if (process.env.ROETO_API_KEY) {
-    authHeader = `Bearer ${process.env.ROETO_API_KEY}`;
   } else {
-    return null;
+    authHeader = `Bearer ${process.env.ROETO_API_KEY}`;
   }
 
   const pathTpl = process.env.ROETO_CLIENT_PATH || '/api/clients/{id}';
@@ -224,7 +222,29 @@ async function fetchRoetoClient(idNumber) {
    POST /api/auth/request-otp
    Body: { id_number: "123456789" }
    ======================== */
-app.post('/api/auth/request-otp', async (req, res) => {
+async function issueOtp(idNumber) {
+  let phone, clientName, clientData;
+
+  if (roetoConfigured()) {
+    const client = await fetchRoetoClient(idNumber);
+    if (!client || !client.phone) return;
+    phone      = client.phone;
+    clientName = client.name;
+    clientData = client;
+  } else {
+    // Roeto not configured → dev/demo mode
+    phone      = process.env.DEV_TEST_PHONE || '0501234567';
+    clientName = 'לקוח/ה יקר/ה';
+    clientData = null;
+  }
+
+  const otp = genOTP();
+  otpStore.set(idNumber, { otp, expires: Date.now() + OTP_TTL_MS, phone, clientName, clientData });
+
+  await sendSMS(phone, `קרן קרן פיננסים | קוד כניסה לפורטל: ${otp} (בתוקף ${OTP_TTL_MS / 60000} דקות)`);
+}
+
+app.post('/api/auth/request-otp', (req, res) => {
   const raw = String(req.body.id_number || '').replace(/\D/g, '').padStart(9, '0');
 
   if (!validateIsraeliId(raw)) {
@@ -235,55 +255,28 @@ app.post('/api/auth/request-otp', async (req, res) => {
     return res.status(429).json({ ok: false, error: 'ניסיונות רבים מדי. נסי שוב בעוד 15 דקות.' });
   }
 
-  try {
-    let phone, clientName, clientData;
+  // The response must not depend on whether (or how quickly) the CRM finds a
+  // client, so it is sent before the lookup and is identical for every valid ID.
+  res.json({ ok: true });
 
-    const client = await fetchRoetoClient(raw);
-
-    if (client === null && (process.env.ROETO_API_URL && process.env.ROETO_API_KEY)) {
-      return res.status(404).json({ ok: false, error: 'לא נמצא לקוח עם תעודת זהות זו במערכת.' });
-    }
-
-    if (client) {
-      phone      = client.phone;
-      clientName = client.name;
-      clientData = client;
-    } else {
-      // Roeto not configured → dev/demo mode
-      phone      = process.env.DEV_TEST_PHONE || '0501234567';
-      clientName = 'לקוח/ה יקר/ה';
-      clientData = null;
-    }
-
-    if (!phone) {
-      return res.status(500).json({ ok: false, error: 'לא נמצא מספר טלפון מקושר לתעודת זהות זו.' });
-    }
-
-    const otp = genOTP();
-    otpStore.set(raw, { otp, expires: Date.now() + OTP_TTL_MS, phone, clientName, clientData });
-
-    await sendSMS(phone, `קרן קרן פיננסים | קוד כניסה לפורטל: ${otp} (בתוקף ${OTP_TTL_MS / 60000} דקות)`);
-
-    res.json({ ok: true, phone: maskPhone(phone) });
-
-  } catch (err) {
-    console.error('request-otp:', err.message);
-    res.status(500).json({ ok: false, error: 'שגיאה בשליחת הקוד. נסי שוב.' });
-  }
+  issueOtp(raw).catch(err => console.error('request-otp:', err.message));
 });
 
 /* ========================
    POST /api/auth/verify-otp
    Body: { id_number, otp }
    ======================== */
+const OTP_REJECTED = { ok: false, error: 'הקוד שגוי או שפג תוקפו. נסי שוב או בקשי קוד חדש.' };
+
 app.post('/api/auth/verify-otp', (req, res) => {
   const raw = String(req.body.id_number || '').replace(/\D/g, '').padStart(9, '0');
   const otp = String(req.body.otp || '').trim();
 
   const record = otpStore.get(raw);
-  if (!record)                    return res.status(401).json({ ok: false, error: 'לא נשלח קוד. בקשי קוד חדש.' });
-  if (Date.now() > record.expires){ otpStore.delete(raw); return res.status(401).json({ ok: false, error: 'הקוד פג תוקף. בקשי קוד חדש.' }); }
-  if (record.otp !== otp)         return res.status(401).json({ ok: false, error: 'קוד שגוי. נסי שוב.' });
+  if (record && Date.now() > record.expires) otpStore.delete(raw);
+  if (!record || Date.now() > record.expires || record.otp !== otp) {
+    return res.status(401).json(OTP_REJECTED);
+  }
 
   otpStore.delete(raw);
 
