@@ -2,6 +2,7 @@ const express = require('express');
 const path    = require('path');
 const fs      = require('fs');
 const crypto  = require('crypto');
+const net     = require('net');
 
 const { createStore }   = require('./store');
 const { generateReply, MIA_MODEL, claudeEnabled } = require('./agent');
@@ -12,6 +13,11 @@ const { createLedger }     = require('./ofek/ledger');
 const app  = express();
 const PORT = process.env.PORT || 3000;
 const WA_NUMBER = '972502423356';
+
+// Behind a reverse proxy, set TRUST_PROXY_HOPS so req.ip (used for login rate
+// limits) is the client address the proxy forwarded rather than the proxy itself.
+const TRUST_PROXY_HOPS = parseInt(process.env.TRUST_PROXY_HOPS);
+if (TRUST_PROXY_HOPS > 0) app.set('trust proxy', TRUST_PROXY_HOPS);
 
 const miaStore = createStore();
 
@@ -95,10 +101,16 @@ function formatPhoneIL(phone) {
 const otpStore     = new Map(); // idNumber -> { otp, expires, phone, clientName, clientData }
 const sessionStore = new Map(); // token    -> { idNumber, expires, clientName, clientData }
 const rateMap      = new Map(); // idNumber -> [timestamps]
+const sourceRateMap = new Map(); // source address -> [timestamps]
+let   globalOtpRequests = [];    // [timestamps] across all sources
 
 const OTP_TTL_MS     = (parseInt(process.env.OTP_EXPIRY_MINUTES) || 10) * 60 * 1000;
 const SESSION_TTL_MS = 4 * 60 * 60 * 1000;
+const OTP_WINDOW_MS  = 15 * 60 * 1000;
 const OTP_MAX_TRIES  = 3;  // per 15 minutes per ID
+const OTP_MAX_PER_SOURCE = parseInt(process.env.OTP_MAX_PER_SOURCE) || 10; // per 15 minutes per source address
+const OTP_MAX_GLOBAL     = parseInt(process.env.OTP_MAX_GLOBAL)     || 30; // per 15 minutes, all sources
+const CRM_TIMEOUT_MS     = parseInt(process.env.ROETO_TIMEOUT_MS)   || 3000;
 
 function genOTP()  { return (100000 + crypto.randomInt(900000)).toString(); }
 
@@ -120,13 +132,47 @@ function maskPhone(phone) {
   return d.slice(0, 3) + '-****' + d.slice(-2);
 }
 
-function isRateLimited(id) {
-  const now = Date.now(), win = 15 * 60 * 1000;
-  const ts = (rateMap.get(id) || []).filter(t => now - t < win);
-  rateMap.set(id, ts);
-  if (ts.length >= OTP_MAX_TRIES) return true;
-  ts.push(now);
-  return false;
+function liveAttempts(timestamps, now) {
+  return (timestamps || []).filter(t => now - t < OTP_WINDOW_MS);
+}
+
+function pruneAttempts(map, now) {
+  for (const [key, ts] of map) if (!liveAttempts(ts, now).length) map.delete(key);
+}
+
+// IPv4-mapped addresses count as IPv4; IPv6 clients are grouped by /64, the
+// smallest block one subscriber is normally assigned.
+function rateLimitSource(req) {
+  const addr = String(req.ip || req.socket.remoteAddress || '').split('%')[0];
+  const mapped = addr.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i);
+  if (mapped) return mapped[1];
+  if (!net.isIPv6(addr)) return addr;
+  const [head, tail] = addr.split('::');
+  const headGroups = head ? head.split(':') : [];
+  const tailGroups = tail ? tail.split(':') : [];
+  const groups = tail === undefined
+    ? headGroups
+    : [...headGroups, ...Array(Math.max(0, 8 - headGroups.length - tailGroups.length)).fill('0'), ...tailGroups];
+  return groups.slice(0, 4).map(g => parseInt(g, 16).toString(16)).join(':') + '::/64';
+}
+
+// Every ceiling is checked before anything is recorded, and nothing between the
+// check and the record yields, so concurrent requests cannot overshoot and a
+// refused request leaves no entry behind. Map sizes stay bounded by OTP_MAX_GLOBAL.
+function reserveOtpAttempt(id, source) {
+  const now = Date.now();
+  const idTs     = liveAttempts(rateMap.get(id), now);
+  const sourceTs = liveAttempts(sourceRateMap.get(source), now);
+  globalOtpRequests = liveAttempts(globalOtpRequests, now);
+  if (idTs.length >= OTP_MAX_TRIES ||
+      sourceTs.length >= OTP_MAX_PER_SOURCE ||
+      globalOtpRequests.length >= OTP_MAX_GLOBAL) return false;
+  idTs.push(now);
+  sourceTs.push(now);
+  globalOtpRequests.push(now);
+  rateMap.set(id, idTs);
+  sourceRateMap.set(source, sourceTs);
+  return true;
 }
 
 function getSession(req) {
@@ -158,7 +204,7 @@ function getSession(req) {
    ======================== */
 let _roetoToken = null; // { value, expiresAt }
 
-async function getRoetoAccessToken() {
+async function getRoetoAccessToken(signal) {
   if (_roetoToken && Date.now() < _roetoToken.expiresAt - 60000) {
     return _roetoToken.value;
   }
@@ -175,6 +221,7 @@ async function getRoetoAccessToken() {
       client_id:     clientId,
       client_secret: clientSecret,
     }),
+    signal,
   });
   if (!res.ok) throw new Error(`Roeto token ${res.status}: ${await res.text()}`);
   const json = await res.json();
@@ -182,13 +229,29 @@ async function getRoetoAccessToken() {
   return _roetoToken.value;
 }
 
-async function fetchRoetoClient(idNumber) {
+// One deadline covers the token request, the client lookup and both response
+// bodies. The race also ends the wait if a fetch never honours the abort.
+function fetchRoetoClient(idNumber) {
+  const controller = new AbortController();
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(`Roeto request timed out after ${CRM_TIMEOUT_MS}ms`);
+      controller.abort(err);
+      reject(err);
+    }, CRM_TIMEOUT_MS);
+  });
+  return Promise.race([lookupRoetoClient(idNumber, controller.signal), deadline])
+    .finally(() => clearTimeout(timer));
+}
+
+async function lookupRoetoClient(idNumber, signal) {
   const base = process.env.ROETO_API_URL;
   if (!base) return null; // dev mode – not configured
 
   let authHeader;
   if (process.env.ROETO_CLIENT_ID && process.env.ROETO_CLIENT_SECRET) {
-    const token = await getRoetoAccessToken();
+    const token = await getRoetoAccessToken(signal);
     authHeader = `Bearer ${token}`;
   } else if (process.env.ROETO_API_KEY) {
     authHeader = `Bearer ${process.env.ROETO_API_KEY}`;
@@ -200,7 +263,8 @@ async function fetchRoetoClient(idNumber) {
   const url = base + pathTpl.replace('{id}', encodeURIComponent(idNumber));
 
   const res = await fetch(url, {
-    headers: { 'Authorization': authHeader, 'Accept': 'application/json' }
+    headers: { 'Authorization': authHeader, 'Accept': 'application/json' },
+    signal,
   });
 
   if (res.status === 404) return null;
@@ -231,7 +295,7 @@ app.post('/api/auth/request-otp', async (req, res) => {
     return res.status(400).json({ ok: false, error: 'מספר תעודת זהות לא תקין' });
   }
 
-  if (isRateLimited(raw)) {
+  if (!reserveOtpAttempt(raw, rateLimitSource(req))) {
     return res.status(429).json({ ok: false, error: 'ניסיונות רבים מדי. נסי שוב בעוד 15 דקות.' });
   }
 
@@ -405,6 +469,9 @@ setInterval(() => {
   const now = Date.now();
   for (const [k, v] of otpStore)     if (now > v.expires) otpStore.delete(k);
   for (const [k, v] of sessionStore) if (now > v.expires) sessionStore.delete(k);
+  pruneAttempts(rateMap, now);
+  pruneAttempts(sourceRateMap, now);
+  globalOtpRequests = liveAttempts(globalOtpRequests, now);
 }, 5 * 60 * 1000);
 
 const server = app.listen(PORT, '0.0.0.0', () => {
