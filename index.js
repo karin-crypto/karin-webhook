@@ -4,6 +4,7 @@ const fs      = require('fs');
 const crypto  = require('crypto');
 
 const { createStore }   = require('./store');
+const { createInquiryStore, cleanInquiryFields, createRateLimiter, clientKey, MAX_FIELD_CHARS } = require('./inquiries');
 const { generateReply, MIA_MODEL, claudeEnabled } = require('./agent');
 const { registerWhatsApp, whatsappConfigured }    = require('./whatsapp');
 const { createOfekRouter } = require('./ofek/routes');
@@ -11,6 +12,9 @@ const { createLedger }     = require('./ofek/ledger');
 
 const app  = express();
 const PORT = process.env.PORT || 3000;
+// Number of reverse proxies in front of the app. Unset: req.ip is the TCP peer and X-Forwarded-For is ignored.
+const TRUST_PROXY_HOPS = parseInt(process.env.TRUST_PROXY_HOPS, 10);
+if (TRUST_PROXY_HOPS > 0) app.set('trust proxy', TRUST_PROXY_HOPS);
 const WA_NUMBER = '972502423356';
 
 const miaStore = createStore();
@@ -44,18 +48,9 @@ app.use(express.static(path.join(__dirname, 'public')));
 /* ========================
    DATA PERSISTENCE
    ======================== */
-const INQUIRIES_FILE = path.join(__dirname, 'data', 'inquiries.json');
-function ensureDataDir() {
-  const dir = path.join(__dirname, 'data');
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-  if (!fs.existsSync(INQUIRIES_FILE)) fs.writeFileSync(INQUIRIES_FILE, '[]');
-}
-function saveInquiry(inquiry) {
-  ensureDataDir();
-  const list = JSON.parse(fs.readFileSync(INQUIRIES_FILE, 'utf8'));
-  list.unshift({ ...inquiry, id: Date.now(), date: new Date().toISOString() });
-  fs.writeFileSync(INQUIRIES_FILE, JSON.stringify(list, null, 2));
-}
+const inquiryStore = createInquiryStore({ file: path.join(__dirname, 'data', 'inquiries.json') });
+const CONTACT_MAX_PER_MINUTE = 8;
+const contactLimiter = createRateLimiter({ limit: CONTACT_MAX_PER_MINUTE, windowMs: 60 * 1000 });
 
 /* ========================
    TWILIO SMS
@@ -327,11 +322,21 @@ app.get('/api/client/data', async (req, res) => {
 /* ========================
    POST /api/contact
    ======================== */
-app.post('/api/contact', (req, res) => {
-  const { name, phone, email, topic, message } = req.body;
+app.post('/api/contact', async (req, res) => {
+  if (!contactLimiter.take(clientKey(req.ip))) {
+    return res.status(429).json({ ok: false, error: 'נשלחו פניות רבות מדי. נסי שוב בעוד דקה.' });
+  }
+  const { fields, error } = cleanInquiryFields(req.body);
+  if (error) return res.status(400).json({ ok: false, error: `כל שדה מוגבל ל-${MAX_FIELD_CHARS} תווים` });
+  const { name, phone, email, topic, message } = fields;
   if (!name || !phone) return res.status(400).json({ ok: false, error: 'שם וטלפון הם שדות חובה' });
 
-  saveInquiry({ name, phone, email, topic, message });
+  try {
+    await inquiryStore.add(fields);
+  } catch (err) {
+    console.error('contact: saving inquiry failed:', err.message);
+    return res.status(500).json({ ok: false, error: 'שגיאה בשמירת הפנייה. נסי שוב.' });
+  }
 
   const topicLabels = {
     pension: 'קרן פנסיה', gemel: 'קופת גמל',
@@ -352,8 +357,7 @@ app.post('/api/contact', (req, res) => {
 app.get('/api/inquiries', (req, res) => {
   if (!process.env.OFEK_ADMIN_TOKEN) return res.status(503).json({ ok: false, error: 'OFEK_ADMIN_TOKEN לא מוגדר' });
   if (!ofekAuthorized(req)) return res.status(401).json({ ok: false, error: 'לא מורשה' });
-  ensureDataDir();
-  res.json(JSON.parse(fs.readFileSync(INQUIRIES_FILE, 'utf8')));
+  res.json(inquiryStore.list());
 });
 
 /* ========================
@@ -405,6 +409,7 @@ setInterval(() => {
   const now = Date.now();
   for (const [k, v] of otpStore)     if (now > v.expires) otpStore.delete(k);
   for (const [k, v] of sessionStore) if (now > v.expires) sessionStore.delete(k);
+  contactLimiter.sweep(now);
 }, 5 * 60 * 1000);
 
 const server = app.listen(PORT, '0.0.0.0', () => {
