@@ -419,7 +419,7 @@
   let edHash = null;
   const edPct = (v) => (v == null ? "—" : `<bdi dir="ltr">${v}%</bdi>`);
   $("edPreview").addEventListener("click", async () => {
-    $("edStatus").textContent = "מושך נתונים רשמיים…"; $("edApprove").hidden = true; edHash = null;
+    $("edStatus").className = "muted"; $("edStatus").textContent = "מושך נתונים רשמיים…"; $("edApprove").hidden = true; edHash = null;
     try {
       const r = await api("/edition-feed/preview?fresh=1");
       const b = r.bundle; const o = b.officialReturns;
@@ -427,6 +427,8 @@
       $("edOut").innerHTML = `<h3 style="margin:12px 0 4px">תשואות רשמיות לפי סוג מסלול — ${esc(per)}</h3><table class="tbl"><tr><th>סוג מסלול</th><th>החודש</th><th>מתחילת השנה</th><th>3 שנים (לשנה)</th><th>5 שנים (לשנה)</th><th>דמי ניהול ממוצעים</th><th>מסלולים</th></tr>` +
         o.rows.map((x) => `<tr><td>${esc(x.category)}</td><td class="num">${edPct(x.month)}</td><td class="num">${edPct(x.yearToDate)}</td><td class="num">${edPct(x.threeYearsAnnual)}</td><td class="num">${edPct(x.fiveYearsAnnual)}</td><td class="num">${edPct(x.averageFee)}</td><td class="num">${x.tracks}</td></tr>`).join("") + "</table>" +
         `<p class="muted" style="margin:6px 0 0">${esc(o.basis)}. מקור: ${esc(o.source)}.</p>` +
+        (o.unavailable && o.unavailable.length ? `<p class="warn" style="margin:6px 0 0">לא זמין כרגע ולכן לא נכלל: ${esc(o.unavailable.map((d) => ({ gemel: "גמל-נט", pension: "פנסיה-נט", insurance: "ביטוח-נט" }[d] || d)).join(", "))}.</p>` : "") +
+        (Object.values(o.latestByDataset || {}).some((p) => p !== o.period) ? `<p class="muted" style="margin:6px 0 0">חלק מהמאגרים כבר פרסמו חודש מאוחר יותר; הטבלה מציגה את החודש שכולם פרסמו.</p>` : "") +
         (b.israelYields ? `<p style="margin:10px 0 0">אג"ח ממשלתי בישראל (${esc(b.israelYields.asOf)}): 5 שנים ${edPct(b.israelYields.y5)}, 10 שנים ${edPct(b.israelYields.y10)}; ציפיות אינפלציה ל-10 שנים ${edPct(b.israelYields.inflationExpectation10y)}. מקור: ${esc(b.israelYields.source)}.</p>` : `<p class="warn" style="margin:10px 0 0">בנק ישראל לא זמין כרגע — תשואות האג"ח לא ייכללו.</p>`) +
         `<p class="muted" style="margin:10px 0 0">כלול גם: מפת תרחישים ל-${b.scenarioMap.rows.length} סוגי מסלולים ו-${b.scenarioMap.scenarios.length} תרחישים, והרקורד של מסלול כללי מאז 1999. ${esc(b.excluded)}</p>`;
       edHash = r.hash;

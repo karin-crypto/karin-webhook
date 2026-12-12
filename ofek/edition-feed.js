@@ -82,7 +82,8 @@ async function latestPeriod(resourceId, fetchImpl) {
   const res = await fetchImpl(`${CKAN}?${params}`, { headers: { Accept: "application/json" } });
   if (!res.ok) throw new Error(`data.gov.il ${res.status}`);
   const body = await res.json();
-  const p = body && body.success && body.result.records[0] ? Number(body.result.records[0].REPORT_PERIOD) : NaN;
+  const rec = body && body.success && body.result && Array.isArray(body.result.records) ? body.result.records[0] : null;
+  const p = rec ? Number(rec.REPORT_PERIOD) : NaN;
   if (!Number.isInteger(p)) throw new Error("data.gov.il: לא נמצא חודש דיווח אחרון");
   return p;
 }
@@ -92,28 +93,36 @@ async function latestPeriod(resourceId, fetchImpl) {
  * `categoryOf(dataset, fundId)` maps a track to its type (from the stored model file).
  */
 async function officialReturnsByType({ categoryOf, fetchImpl = fetch } = {}) {
-  const periods = {};
-  const byCat = new Map();
+  // 1. each dataset's latest month; a dataset that cannot be read is left out and named
+  const latest = {};
+  const unavailable = [];
   for (const ds of Object.keys(RESOURCES)) {
-    const period = await latestPeriod(RESOURCES[ds], fetchImpl);
-    periods[ds] = period;
-    const { records } = await fetchCkan({ resourceId: RESOURCES[ds], filters: { REPORT_PERIOD: period }, maxRows: 5000, pageSize: 5000, fetchImpl });
-    for (const r of records) {
+    try { latest[ds] = await latestPeriod(RESOURCES[ds], fetchImpl); } catch { unavailable.push(ds); }
+  }
+  if (!Object.keys(latest).length) throw new Error("data.gov.il: אף מאגר של רשות שוק ההון לא זמין כרגע");
+  // 2. one month for the whole table: the latest month every readable dataset has published
+  const period = Math.min(...Object.values(latest));
+  const byCat = new Map();
+  for (const ds of Object.keys(latest)) {
+    let records;
+    try {
+      ({ records } = await fetchCkan({ resourceId: RESOURCES[ds], filters: { REPORT_PERIOD: period }, maxRows: 5000, pageSize: 5000, fetchImpl }));
+    } catch { unavailable.push(ds); continue; }
+    for (const r of records || []) {
       const cat = categoryOf(ds, Number(r.FUND_ID));
       if (!cat || !EDITION_CATEGORIES.includes(cat)) continue;
       if (!byCat.has(cat)) byCat.set(cat, []);
       byCat.get(cat).push(r);
     }
   }
-  // the edition reports one month: the latest one every dataset has published
-  const period = Math.min(...Object.values(periods));
   const rows = EDITION_CATEGORIES.map((cat) => {
     const recs = (byCat.get(cat) || []).filter((r) => Number(r.REPORT_PERIOD) === period && Number.isFinite(num(r.MONTHLY_YIELD)));
     if (recs.length < MIN_TRACKS) return null;
     const pick = (f) => round(median(recs.map((r) => num(r[f]))));
+    const count = (f) => recs.filter((r) => Number.isFinite(num(r[f]))).length;
     const [product, type] = cat.split(" · ");
     return {
-      category: cat, product, type, tracks: recs.length,
+      category: cat, product, type, tracks: recs.length, tracksWithFiveYears: count("AVG_ANNUAL_YIELD_TRAILING_5YRS"),
       month: pick("MONTHLY_YIELD"),
       yearToDate: pick("YEAR_TO_DATE_YIELD"),
       threeYearsAnnual: pick("AVG_ANNUAL_YIELD_TRAILING_3YRS"),
@@ -121,7 +130,12 @@ async function officialReturnsByType({ categoryOf, fetchImpl = fetch } = {}) {
       averageFee: pick("AVG_ANNUAL_MANAGEMENT_FEE"),
     };
   }).filter(Boolean);
-  return { period: String(period), periodsByDataset: Object.fromEntries(Object.entries(periods).map(([k, v]) => [k, String(v)])), rows };
+  return {
+    period: String(period),
+    latestByDataset: Object.fromEntries(Object.entries(latest).map(([k, v]) => [k, String(v)])),
+    unavailable: [...new Set(unavailable)],
+    rows,
+  };
 }
 
 function scenarioMap(baseline) {
@@ -138,7 +152,6 @@ function generalTrackRecord() {
   return {
     period: g.period,
     windows: g.windows,
-    afterDeclines: g.drawdowns ? g.drawdowns.onceDown : null,
     note: "מה שקרה בפועל במסלול כללי חציוני בקופות גמל ובקרנות השתלמות, לפי נתוני רשות שוק ההון, לפני דמי ניהול. תיאור העבר, לא תחזית.",
   };
 }

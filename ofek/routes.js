@@ -525,10 +525,14 @@ function createOfekRouter({ ledger = createLedger(), token = process.env.OFEK_AD
  * (OFEK_EDITION_TOKEN), separate from the admin token, and a single route
  * that returns only the latest bundle Karin approved.
  */
-function createEditionFeedRouter({ editionFeed, token = process.env.OFEK_EDITION_TOKEN } = {}) {
+function createEditionFeedRouter({ editionFeed, token = process.env.OFEK_EDITION_TOKEN, adminToken = process.env.OFEK_ADMIN_TOKEN } = {}) {
   const router = express.Router();
+  // the edition's token must never also open the admin API
+  const sameAsAdmin = !!token && !!adminToken && tokenMatches(token, adminToken);
+  if (sameAsAdmin) console.error("ofek feed: OFEK_EDITION_TOKEN equals OFEK_ADMIN_TOKEN — the feed stays off until they differ");
   router.use((req, res, next) => {
     if (!token) return res.status(503).json({ ok: false, error: "OFEK_EDITION_TOKEN לא מוגדר" });
+    if (sameAsAdmin) return res.status(503).json({ ok: false, error: "מפתח המהדורה חייב להיות שונה ממפתח הניהול" });
     const auth = req.headers.authorization || "";
     if (!auth.startsWith("Bearer ") || !tokenMatches(auth.slice(7), token)) return res.status(401).json({ ok: false, error: "לא מורשה" });
     next();

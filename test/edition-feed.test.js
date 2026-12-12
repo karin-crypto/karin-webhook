@@ -73,6 +73,41 @@ test("edition feed: official medians per track type, thin types left out, nothin
   for (const internal of ["estimate", "probability", "earlyWarning", "forecast", "Globes", "גלובס"]) assert.equal(text.includes(internal), false, internal);
 });
 
+test("edition feed: datasets on different months share the earliest month; a failing dataset is named, not fatal", async () => {
+  // Gemel-Net has published November, Bituach-Net is still on October; Pension-Net is down
+  const rows = {
+    gemel: [
+      ...[1, 2, 3, 4, 5, 6].map((id) => ({ FUND_ID: id, REPORT_PERIOD: 202611, MONTHLY_YIELD: -1 })),
+      ...[1, 2, 3, 4, 5, 6].map((id) => ({ FUND_ID: id, REPORT_PERIOD: 202610, MONTHLY_YIELD: id / 10 })),
+    ],
+    insurance: [31, 32, 33, 34, 35].map((id) => ({ FUND_ID: id, REPORT_PERIOD: 202610, MONTHLY_YIELD: 0.2 })),
+  };
+  const latest = { gemel: 202611, insurance: 202610 };
+  const funds = { funds: [...FUNDS.funds, ...[31, 32, 33, 34, 35].map((id) => ({ id, ds: "insurance", cat: "ביטוח · כללי" }))] };
+  const byResource = Object.fromEntries(Object.entries(RESOURCES).map(([ds, id]) => [id, ds]));
+  const fetchImpl = async (url) => {
+    const u = new URL(url);
+    const ds = byResource[u.searchParams.get("resource_id")];
+    if (u.hostname !== "data.gov.il" || ds === "pension") return { ok: false, status: 503, json: async () => ({}), text: async () => "" };
+    if (u.searchParams.get("sort")) return { ok: true, json: async () => ({ success: true, result: { records: [{ REPORT_PERIOD: latest[ds] }] } }) };
+    const f = JSON.parse(u.searchParams.get("filters") || "{}");
+    const recs = rows[ds].filter((r) => r.REPORT_PERIOD === f.REPORT_PERIOD).slice(Number(u.searchParams.get("offset") || 0));
+    return { ok: true, json: async () => ({ success: true, result: { records: recs, total: recs.length } }) };
+  };
+  const { feed } = make({ loadFunds: () => funds, fetchImpl });
+  const { bundle } = await feed.build();
+  const o = bundle.officialReturns;
+  assert.equal(o.period, "202610");
+  assert.deepEqual(o.unavailable, ["pension"]);
+  assert.deepEqual(o.latestByDataset, { gemel: "202611", insurance: "202610" });
+  assert.deepEqual(o.rows.map((r) => r.category), ["גמל/השתלמות · כללי", "ביטוח · כללי"]); // provident funds are kept, at October
+  assert.equal(o.rows[0].month, 0.35);
+  assert.equal(bundle.generalTrackRecord.afterDeclines, undefined); // decline frequencies stay internal
+  // every dataset down: the preview fails rather than publishing an empty table
+  const down = make({ fetchImpl: async () => ({ ok: false, status: 503, json: async () => ({}), text: async () => "" }) });
+  await assert.rejects(down.feed.build(), /אף מאגר/);
+});
+
 test("edition feed: approval is required, must match the preview, and is what the edition reads", async () => {
   const { feed, ledger } = make();
   assert.equal(await feed.latestApproved(), null);
@@ -91,7 +126,7 @@ test("edition feed routes: own token, approved data only; admin preview and appr
   const { feed, ledger } = make();
   const app = express();
   app.use(express.json());
-  app.use("/api/ofek-feed", createEditionFeedRouter({ editionFeed: feed, token: "edition-token" }));
+  app.use("/api/ofek-feed", createEditionFeedRouter({ editionFeed: feed, token: "edition-token", adminToken: "admin-token" }));
   app.use("/api/ofek", createOfekRouter({ ledger, token: "admin-token", editionFeed: feed, runResearch: async () => ({}) }));
   const server = app.listen(0);
   const base = `http://127.0.0.1:${server.address().port}`;
@@ -116,10 +151,23 @@ test("edition feed routes: own token, approved data only; admin preview and appr
   }
 });
 
+test("edition feed: a token equal to the admin token keeps the feed off", async () => {
+  const { feed } = make();
+  const app = express();
+  app.use("/api/ofek-feed", createEditionFeedRouter({ editionFeed: feed, token: "same", adminToken: "same" }));
+  const server = app.listen(0);
+  try {
+    const r = await fetch(`http://127.0.0.1:${server.address().port}/api/ofek-feed/edition`, { headers: { authorization: "Bearer same" } });
+    assert.equal(r.status, 503);
+  } finally {
+    server.close();
+  }
+});
+
 test("edition feed: no token configured means the feed is off", async () => {
   const { feed } = make();
   const app = express();
-  app.use("/api/ofek-feed", createEditionFeedRouter({ editionFeed: feed, token: "" }));
+  app.use("/api/ofek-feed", createEditionFeedRouter({ editionFeed: feed, token: "", adminToken: "admin" }));
   const server = app.listen(0);
   try {
     const r = await fetch(`http://127.0.0.1:${server.address().port}/api/ofek-feed/edition`, { headers: { authorization: "Bearer x" } });
