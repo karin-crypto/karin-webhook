@@ -1,0 +1,104 @@
+{
+  "title": "רשימת המקורות של אופק",
+  "asOf": "2026-12-12",
+  "basis": "נבנה מקריאת הקוד של אופק (karin-webhook, ענף main אחרי PR 18) ומהגדרות האתר החי ב-Railway. מסמך תכנון — לא מחובר לשום מערכת.",
+  "ratingScale": {
+    "A": "מקור רשמי ראשוני",
+    "B": "מקור משני אמין, או נתון רשמי שהוזן ידנית",
+    "C": "מקור משני שלא אומת, או נתון שנשען על מקור כזה"
+  },
+  "sources": [
+    {
+      "id": "cma_gemelnet", "name": "רשות שוק ההון — גמל-נט, פנסיה-נט, ביטוח-נט (דרך data.gov.il)",
+      "type": "רשמי", "rating": "A", "provides": "תשואה חודשית רשמית לכל מסלול, נכסים, חשיפות, דמי ניהול ממוצעים",
+      "where": "ofek/connectors/gemelnet.js", "mode": "אוטומטי", "liveOnSite": true, "cost": "חינם",
+      "license": "מידע ממשלתי פתוח באתר data.gov.il — לא בדקתי את נוסח הרישיון",
+      "caveats": ["מתפרסם באיחור של כחודש וחצי", "תשואה ברוטו, לפני דמי ניהול (מאומת לפנסיה-נט בלבד)"]
+    },
+    {
+      "id": "boi_usd_ils", "name": "בנק ישראל — שער יציג דולר/שקל",
+      "type": "רשמי", "rating": "A", "provides": "שער יציג יומי",
+      "where": "ofek/connectors/market.js (fetchUsdIls)", "mode": "אוטומטי", "liveOnSite": true, "cost": "חינם",
+      "license": "מידע רשמי פתוח של בנק ישראל", "caveats": []
+    },
+    {
+      "id": "boi_yield_curve", "name": "בנק ישראל — עקום תשואות ממשלתי וציפיות אינפלציה",
+      "type": "רשמי", "rating": "A", "provides": "תשואת אג\"ח ממשלתי ל-5 ול-10 שנים, ציפיות אינפלציה ל-10 שנים (ממוצע חודשי)",
+      "where": "ofek/connectors/market.js (fetchYieldCurve); גיבוי: ofek/data/yield-snapshot.json", "mode": "אוטומטי, עם גיבוי שמור", "liveOnSite": true, "cost": "חינם",
+      "license": "מידע רשמי פתוח של בנק ישראל", "caveats": ["ממוצע חודשי, לא נתון יומי"]
+    },
+    {
+      "id": "boi_cpi", "name": "מדד המחירים לצרכן (הלשכה המרכזית לסטטיסטיקה, דרך בנק ישראל)",
+      "type": "רשמי", "rating": "B", "provides": "אינפלציה ב-5 השנים האחרונות (3.16% לשנה)",
+      "where": "ofek/data/yield-snapshot.json (trailingInflation5y)", "mode": "ידני", "liveOnSite": true, "cost": "חינם",
+      "license": "מידע רשמי פתוח", "caveats": ["נתון רשמי שהוזן ידנית — צריך לעדכן עם רענון הבסיס"]
+    },
+    {
+      "id": "boi_research_series", "name": "בנק ישראל — ריבית בנק ישראל, מדד מצב המשק, זרימות לקרנות נאמנות",
+      "type": "רשמי", "rating": "A", "provides": "סדרות שנבדקו במחקר בלבד",
+      "where": "קבצי מחקר מחוץ למאגר", "mode": "מחקר בלבד", "liveOnSite": false, "cost": "חינם",
+      "license": "מידע רשמי פתוח של בנק ישראל", "caveats": ["לא מחובר לאתר; מדד מצב המשק הוא מועמד מחקרי בלבד ולא עבר את בדיקת המובהקות"]
+    },
+    {
+      "id": "globes_indices", "name": "גלובס — שירות נתונים (שערי סגירה של מדדים)",
+      "type": "נתוני שוק", "rating": "B", "provides": "שערי סגירה: ת\"א 125, תל גוב כללי, תל בונד 60, S&P 500",
+      "where": "ofek/connectors/market.js (OFEK_INDEX_SOURCE=globes)", "mode": "אוטומטי", "liveOnSite": true, "cost": "ללא תשלום כיום",
+      "license": "תנאי השימוש (גרסה מ-25.12.2019) מתירים שימוש פרטי ואישי בלבד — השימוש העסקי הנוכחי אינו מכוסה",
+      "caveats": ["חובה לפתור את הרישיון לפני פרסום נתונים מהמקור הזה", "נמצא פער אחד מול העיתונות (ת\"א 125 ב-26.11: ‎2.78% מול ‎2.95%)"]
+    },
+    {
+      "id": "shiller_dataset", "name": "נתוני רוברט שילר ל-S&P 500 (מאגר ציבורי)",
+      "type": "מחקר", "rating": "A", "provides": "155 שנות מחיר, דיבידנד ומכפיל רווח מנוכה מחזוריות",
+      "where": "מחקר; התוצאה קבועה בקוד (ofek/track-forecast.js, VALUATION_FIT)", "mode": "מחקר", "liveOnSite": true, "cost": "חינם",
+      "license": "נחלת הכלל (ODC-PDDL)", "caveats": ["הערך האחרון במאגר הוא מספטמבר 2023"]
+    },
+    {
+      "id": "cape_now", "name": "מכפיל שילר הנוכחי של S&P 500 (39)",
+      "type": "נתוני שוק", "rating": "C", "provides": "עוגן התמחור בתחזית ל-S&P 500",
+      "where": "ofek/data/valuation-snapshot.json", "mode": "ידני, לעדכן כל רבעון", "liveOnSite": true, "cost": "חינם",
+      "license": "אתרי מעקב (multpl, gurufocus) — לא נבדקו תנאי שימוש", "caveats": ["מקור משני"]
+    },
+    {
+      "id": "spx_dividend_yield", "name": "תשואת הדיבידנד של S&P 500 (1.1%)",
+      "type": "נתוני שוק", "rating": "B", "provides": "ניכוי הדיבידנד מעוגני S&P 500",
+      "where": "ofek/data/valuation-snapshot.json", "mode": "ידני, לעדכן כל רבעון", "liveOnSite": true, "cost": "חינם",
+      "license": "פרסומים של S&P Dow Jones Indices ואתרי מעקב", "caveats": ["חלק מהמקורות משניים"]
+    },
+    {
+      "id": "ta_total_return", "name": "שיטת החישוב של מדדי תל אביב (כולל דיבידנדים)",
+      "type": "הנחה", "rating": "C", "provides": "ההחלטה לא לנכות דיבידנד ממדדי תל אביב",
+      "where": "ofek/track-forecast.js", "mode": "הנחה", "liveOnSite": true, "cost": "חינם",
+      "license": "—", "caveats": ["נשען על מקור משני (תוכן ממומן); לאמת מול מסמך המתודולוגיה של הבורסה"]
+    },
+    {
+      "id": "pension_guarantee", "name": "הבטחת התשואה בקרנות פנסיה מקיפות (30%; 60% במסלולי מקבלי קצבה)",
+      "type": "הנחה", "rating": "B", "provides": "התאמת האינפלציה לחלק המובטח",
+      "where": "ofek/track-service.js", "mode": "הנחה", "liveOnSite": true, "cost": "חינם",
+      "license": "—", "caveats": ["ה-30% מבוסס על משרד האוצר ובנק ישראל; ה-60% למקבלי קצבה לא אומת במסמך רשמי"]
+    },
+    {
+      "id": "web_search", "name": "חיפוש רשת וקריאת דפים (כלי של Claude)",
+      "type": "חדשות ומחקר", "rating": "לפי האתר", "provides": "נתונים עדכניים, חדשות, הצהרות — כל נתון עם מקור ותאריך",
+      "where": "ofek/agent.js, ofek/research.js", "mode": "לפי בקשה, דרך הסוכן", "liveOnSite": true, "cost": "לפי שימוש ב-Claude",
+      "license": "תנאי השימוש של כל אתר בנפרד", "caveats": ["הדירוג נקבע לכל דף לפי היררכיית המקורות (ofek/prompt.js)"]
+    },
+    {
+      "id": "licensed_mcp", "name": "מקורות בתשלום דרך חיבור (S&P Global, Morningstar, FactSet וכדומה)",
+      "type": "נתוני שוק ומחקר", "rating": "A", "provides": "מקום מוכן בקוד; אף מקור לא מחובר",
+      "where": "ofek/sources.js (OFEK_MCP_SERVERS)", "mode": "לא מוגדר", "liveOnSite": false, "cost": "דורש מנוי אצל הספק",
+      "license": "לפי חוזה עם הספק", "caveats": ["לא מחובר כיום"]
+    },
+    {
+      "id": "indicator_registry", "name": "מרשם האינדיקטורים של אופק",
+      "type": "מנגנון", "rating": "—", "provides": "כרטיס לכל אינדיקטור עם מקור ותנאי שימוש, וסטטוס (מחקרי / ניסיון / פעיל)",
+      "where": "ofek/indicators.js (/api/ofek/indicators)", "mode": "דורש אישור קארין לכל שינוי", "liveOnSite": true, "cost": "—",
+      "license": "—", "caveats": ["ריק כיום — אף אינדיקטור לא נרשם"]
+    }
+  ],
+  "gapsForEdition": [
+    "ת\"א 35 — לא קיים באופק",
+    "ריבית בנק ישראל — נבדקה במחקר, לא מחוברת לאתר",
+    "הצהרות טראמפ — אין מקור קבוע באופק; רק חיפוש רשת",
+    "כותרות חדשות ובלומברג — אין מקור באופק; בעיית רישיון לפרסום"
+  ]
+}
