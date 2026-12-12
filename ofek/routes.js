@@ -521,26 +521,18 @@ function createOfekRouter({ ledger = createLedger(), token = process.env.OFEK_AD
 }
 
 /**
- * Read-only feed for the public weekly edition. Its own token
- * (OFEK_EDITION_TOKEN), separate from the admin token, and a single route
- * that returns only the latest bundle Karin approved.
+ * Read-only feed for the public weekly edition. It serves only the latest
+ * bundle Karin approved for publication on the public site, so it needs no
+ * key: everything it returns is, by her approval, public. It reads the ledger
+ * only (no outside calls), offers a single GET route and accepts no input.
+ * The admin API stays behind OFEK_ADMIN_TOKEN.
  */
-function createEditionFeedRouter({ editionFeed, token = process.env.OFEK_EDITION_TOKEN, adminToken = process.env.OFEK_ADMIN_TOKEN } = {}) {
+function createEditionFeedRouter({ editionFeed } = {}) {
   const router = express.Router();
-  // the edition's token must never also open the admin API
-  const sameAsAdmin = !!token && !!adminToken && tokenMatches(token, adminToken);
-  if (sameAsAdmin) console.error("ofek feed: OFEK_EDITION_TOKEN equals OFEK_ADMIN_TOKEN — the feed stays off until they differ");
-  router.use((req, res, next) => {
-    if (!token) return res.status(503).json({ ok: false, error: "OFEK_EDITION_TOKEN לא מוגדר" });
-    if (sameAsAdmin) return res.status(503).json({ ok: false, error: "מפתח המהדורה חייב להיות שונה ממפתח הניהול" });
-    const auth = req.headers.authorization || "";
-    if (!auth.startsWith("Bearer ") || !tokenMatches(auth.slice(7), token)) return res.status(401).json({ ok: false, error: "לא מורשה" });
-    next();
-  });
   router.get("/edition", async (_req, res) => {
     try {
       const approved = await editionFeed.latestApproved();
-      res.set("Cache-Control", "no-store");
+      res.set("Cache-Control", "public, max-age=300");
       res.json({ ok: true, approved: approved ? { approvedAt: approved.approvedAt, bundleHash: approved.bundleHash } : null, bundle: approved ? approved.bundle : null });
     } catch (err) {
       console.error("ofek feed:", err);
