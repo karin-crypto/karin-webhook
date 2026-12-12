@@ -6,7 +6,9 @@ const crypto  = require('crypto');
 const { createStore }   = require('./store');
 const { generateReply, MIA_MODEL, claudeEnabled } = require('./agent');
 const { registerWhatsApp, whatsappConfigured }    = require('./whatsapp');
-const { createOfekRouter } = require('./ofek/routes');
+const { createOfekRouter, createEditionFeedRouter } = require('./ofek/routes');
+const { createEditionFeed } = require('./ofek/edition-feed');
+const ofekTrackService = require('./ofek/track-service');
 const { createLedger }     = require('./ofek/ledger');
 
 const app  = express();
@@ -384,7 +386,11 @@ registerWhatsApp(app, miaStore);
    OFEK AI 4.0 – INVESTMENT RESEARCH (internal, token-protected)
    ======================== */
 const ofekLedger = createLedger();
-app.use('/api/ofek', createOfekRouter({ ledger: ofekLedger }));
+// one feed instance, so a preview and its approval see the same data
+const ofekEditionFeed = createEditionFeed({ ledger: ofekLedger, loadBaseline: ofekTrackService.loadBaseline, loadFunds: ofekTrackService.loadFunds });
+// read-only feed for the public weekly edition (own token; approved data only)
+app.use('/api/ofek-feed', createEditionFeedRouter({ editionFeed: ofekEditionFeed }));
+app.use('/api/ofek', createOfekRouter({ ledger: ofekLedger, editionFeed: ofekEditionFeed }));
 
 app.get('/health', (req, res) => res.json({
   status: 'ok',

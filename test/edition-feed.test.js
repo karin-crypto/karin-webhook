@@ -1,0 +1,178 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const express = require("express");
+
+const { createLedger, memoryBackend } = require("../ofek/ledger");
+const { createEditionFeed, EDITION_CATEGORIES } = require("../ofek/edition-feed");
+const { createOfekRouter, createEditionFeedRouter } = require("../ofek/routes");
+const { RESOURCES } = require("../ofek/connectors/gemelnet");
+const market = require("../ofek/connectors/market");
+const trackService = require("../ofek/track-service");
+
+// Six general provident tracks, four equity tracks (too few to publish), one pension general track.
+const FUNDS = {
+  funds: [
+    ...[1, 2, 3, 4, 5, 6].map((id) => ({ id, ds: "gemel", cat: "גמל/השתלמות · כללי" })),
+    ...[11, 12, 13, 14].map((id) => ({ id, ds: "gemel", cat: "גמל/השתלמות · מניות" })),
+    { id: 21, ds: "pension", cat: "פנסיה מקיפה · כללי" },
+  ],
+};
+const ROWS = {
+  gemel: [
+    ...[1, 2, 3, 4, 5, 6].map((id) => ({ FUND_ID: id, REPORT_PERIOD: 202610, MONTHLY_YIELD: id / 10, YEAR_TO_DATE_YIELD: id, AVG_ANNUAL_YIELD_TRAILING_3YRS: 10, AVG_ANNUAL_YIELD_TRAILING_5YRS: 6, AVG_ANNUAL_MANAGEMENT_FEE: 0.5 })),
+    ...[11, 12, 13, 14].map((id) => ({ FUND_ID: id, REPORT_PERIOD: 202610, MONTHLY_YIELD: -1, YEAR_TO_DATE_YIELD: 9 })),
+    { FUND_ID: 99, REPORT_PERIOD: 202610, MONTHLY_YIELD: 50 }, // a track with no type is ignored
+  ],
+  pension: [{ FUND_ID: 21, REPORT_PERIOD: 202610, MONTHLY_YIELD: -0.7 }],
+  insurance: [],
+};
+
+function fakeFetch() {
+  const byResource = Object.fromEntries(Object.entries(RESOURCES).map(([ds, id]) => [id, ds]));
+  return async (url) => {
+    const u = new URL(url);
+    if (u.hostname !== "data.gov.il") return { ok: false, status: 503, json: async () => ({}), text: async () => "" };
+    const ds = byResource[u.searchParams.get("resource_id")];
+    const rows = ROWS[ds] || [];
+    if (u.searchParams.get("sort")) {
+      return { ok: true, json: async () => ({ success: true, result: { records: [{ REPORT_PERIOD: 202610 }], total: 1 } }) };
+    }
+    const filters = JSON.parse(u.searchParams.get("filters") || "{}");
+    const recs = rows.filter((r) => !filters.REPORT_PERIOD || r.REPORT_PERIOD === filters.REPORT_PERIOD);
+    const offset = Number(u.searchParams.get("offset") || 0);
+    return { ok: true, json: async () => ({ success: true, result: { records: recs.slice(offset), total: recs.length } }) };
+  };
+}
+
+const make = (over = {}) => {
+  market._clearCache();
+  const ledger = createLedger({ backend: memoryBackend() });
+  const feed = createEditionFeed({ ledger, loadBaseline: trackService.loadBaseline, loadFunds: () => FUNDS, fetchImpl: fakeFetch(), ...over });
+  return { ledger, feed };
+};
+const approval = { approvedBy: "karin", approvedAt: "2026-12-12T10:00:00Z" };
+
+test("edition feed: official medians per track type, thin types left out, nothing internal", async () => {
+  const { feed } = make();
+  const { bundle, hash } = await feed.build();
+  assert.match(hash, /^[0-9a-f]{64}$/);
+  assert.equal(bundle.officialReturns.period, "202610");
+  assert.deepEqual(bundle.officialReturns.rows.map((r) => r.category), ["גמל/השתלמות · כללי"]); // 4 equity tracks and 1 pension track are too few
+  const g = bundle.officialReturns.rows[0];
+  assert.equal(g.tracks, 6);
+  assert.equal(g.month, 0.35); // median of 0.1 … 0.6
+  assert.equal(g.yearToDate, 3.5);
+  assert.equal(g.averageFee, 0.5);
+  assert.equal(bundle.israelYields, null); // the Bank of Israel was unreachable: left out, not invented
+  assert.ok(bundle.scenarioMap.rows.length >= 1 && bundle.scenarioMap.rows.every((r) => Object.keys(r.impacts).length === bundle.scenarioMap.scenarios.length));
+  assert.ok(bundle.generalTrackRecord.windows["5y"]);
+  assert.ok(EDITION_CATEGORIES.includes("ביטוח · כללי"));
+  const text = JSON.stringify(bundle);
+  for (const internal of ["estimate", "probability", "earlyWarning", "forecast", "Globes", "גלובס"]) assert.equal(text.includes(internal), false, internal);
+});
+
+test("edition feed: datasets on different months share the earliest month; a failing dataset is named, not fatal", async () => {
+  // Gemel-Net has published November, Bituach-Net is still on October; Pension-Net is down
+  const rows = {
+    gemel: [
+      ...[1, 2, 3, 4, 5, 6].map((id) => ({ FUND_ID: id, REPORT_PERIOD: 202611, MONTHLY_YIELD: -1 })),
+      ...[1, 2, 3, 4, 5, 6].map((id) => ({ FUND_ID: id, REPORT_PERIOD: 202610, MONTHLY_YIELD: id / 10 })),
+    ],
+    insurance: [31, 32, 33, 34, 35].map((id) => ({ FUND_ID: id, REPORT_PERIOD: 202610, MONTHLY_YIELD: 0.2 })),
+  };
+  const latest = { gemel: 202611, insurance: 202610 };
+  const funds = { funds: [...FUNDS.funds, ...[31, 32, 33, 34, 35].map((id) => ({ id, ds: "insurance", cat: "ביטוח · כללי" }))] };
+  const byResource = Object.fromEntries(Object.entries(RESOURCES).map(([ds, id]) => [id, ds]));
+  const fetchImpl = async (url) => {
+    const u = new URL(url);
+    const ds = byResource[u.searchParams.get("resource_id")];
+    if (u.hostname !== "data.gov.il" || ds === "pension") return { ok: false, status: 503, json: async () => ({}), text: async () => "" };
+    if (u.searchParams.get("sort")) return { ok: true, json: async () => ({ success: true, result: { records: [{ REPORT_PERIOD: latest[ds] }] } }) };
+    const f = JSON.parse(u.searchParams.get("filters") || "{}");
+    const recs = rows[ds].filter((r) => r.REPORT_PERIOD === f.REPORT_PERIOD).slice(Number(u.searchParams.get("offset") || 0));
+    return { ok: true, json: async () => ({ success: true, result: { records: recs, total: recs.length } }) };
+  };
+  const { feed } = make({ loadFunds: () => funds, fetchImpl });
+  const { bundle } = await feed.build();
+  const o = bundle.officialReturns;
+  assert.equal(o.period, "202610");
+  assert.deepEqual(o.unavailable, ["pension"]);
+  assert.deepEqual(o.latestByDataset, { gemel: "202611", insurance: "202610" });
+  assert.deepEqual(o.rows.map((r) => r.category), ["גמל/השתלמות · כללי", "ביטוח · כללי"]); // provident funds are kept, at October
+  assert.equal(o.rows[0].month, 0.35);
+  assert.equal(bundle.generalTrackRecord.afterDeclines, undefined); // decline frequencies stay internal
+  // every dataset down: the preview fails rather than publishing an empty table
+  const down = make({ fetchImpl: async () => ({ ok: false, status: 503, json: async () => ({}), text: async () => "" }) });
+  await assert.rejects(down.feed.build(), /אף מאגר/);
+});
+
+test("edition feed: approval is required, must match the preview, and is what the edition reads", async () => {
+  const { feed, ledger } = make();
+  assert.equal(await feed.latestApproved(), null);
+  const { hash, bundle } = await feed.build();
+  await assert.rejects(feed.approve({ hash }), (e) => e.status === 403);
+  await assert.rejects(feed.approve({ hash: "0".repeat(64), approval }), (e) => e.status === 409);
+  const entry = await feed.approve({ hash, approval });
+  assert.equal(entry.type, "edition_feed_approved");
+  const live = await feed.latestApproved();
+  assert.equal(live.bundleHash, hash);
+  assert.deepEqual(live.bundle, bundle);
+  assert.equal((await ledger.verify()).ok, true);
+});
+
+test("edition feed routes: own token, approved data only; admin preview and approve", async () => {
+  const { feed, ledger } = make();
+  const app = express();
+  app.use(express.json());
+  app.use("/api/ofek-feed", createEditionFeedRouter({ editionFeed: feed, token: "edition-token", adminToken: "admin-token" }));
+  app.use("/api/ofek", createOfekRouter({ ledger, token: "admin-token", editionFeed: feed, runResearch: async () => ({}) }));
+  const server = app.listen(0);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const call = (path, { token, body } = {}) => fetch(base + path, { method: body ? "POST" : "GET", headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: body ? JSON.stringify(body) : undefined });
+  try {
+    assert.equal((await call("/api/ofek-feed/edition")).status, 401);
+    assert.equal((await call("/api/ofek-feed/edition", { token: "admin-token" })).status, 401); // the admin token does not open the feed
+    assert.equal((await call("/api/ofek/edition-feed/preview", { token: "edition-token" })).status, 401); // nor the reverse
+    const before = await (await call("/api/ofek-feed/edition", { token: "edition-token" })).json();
+    assert.equal(before.bundle, null);
+    const preview = await (await call("/api/ofek/edition-feed/preview", { token: "admin-token" })).json();
+    assert.equal(preview.approved, null);
+    const ok = await call("/api/ofek/edition-feed/approve", { token: "admin-token", body: { hash: preview.hash, approval } });
+    assert.equal(ok.status, 201);
+    const after = await (await call("/api/ofek-feed/edition", { token: "edition-token" })).json();
+    assert.equal(after.approved.bundleHash, preview.hash);
+    assert.equal(after.bundle.officialReturns.period, "202610");
+    const again = await (await call("/api/ofek/edition-feed/preview", { token: "admin-token" })).json();
+    assert.equal(again.approved.same, true);
+  } finally {
+    server.close();
+  }
+});
+
+test("edition feed: a token equal to the admin token keeps the feed off", async () => {
+  const { feed } = make();
+  const app = express();
+  app.use("/api/ofek-feed", createEditionFeedRouter({ editionFeed: feed, token: "same", adminToken: "same" }));
+  const server = app.listen(0);
+  try {
+    const r = await fetch(`http://127.0.0.1:${server.address().port}/api/ofek-feed/edition`, { headers: { authorization: "Bearer same" } });
+    assert.equal(r.status, 503);
+  } finally {
+    server.close();
+  }
+});
+
+test("edition feed: no token configured means the feed is off", async () => {
+  const { feed } = make();
+  const app = express();
+  app.use("/api/ofek-feed", createEditionFeedRouter({ editionFeed: feed, token: "", adminToken: "admin" }));
+  const server = app.listen(0);
+  try {
+    const r = await fetch(`http://127.0.0.1:${server.address().port}/api/ofek-feed/edition`, { headers: { authorization: "Bearer x" } });
+    assert.equal(r.status, 503);
+  } finally {
+    server.close();
+  }
+});

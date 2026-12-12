@@ -25,6 +25,7 @@ const { recordsToTracks, parseCsv, fetchCkan, RESOURCES } = require("./connector
 const { buildDcf, buildComps } = require("./valuation");
 const trackModel = require("./track-model");
 const trackService = require("./track-service");
+const { createEditionFeed } = require("./edition-feed");
 const trackExplain = require("./track-explain");
 const marketData = require("./connectors/market");
 const { createAgent } = require("./agent");
@@ -36,8 +37,9 @@ function tokenMatches(given, expected) {
   return crypto.timingSafeEqual(a, b);
 }
 
-function createOfekRouter({ ledger = createLedger(), token = process.env.OFEK_ADMIN_TOKEN, runResearch = research.runResearch, reportClient, fetchImpl, agentClient } = {}) {
+function createOfekRouter({ ledger = createLedger(), token = process.env.OFEK_ADMIN_TOKEN, runResearch = research.runResearch, reportClient, fetchImpl, agentClient, editionFeed } = {}) {
   const router = express.Router();
+  const feed = editionFeed || createEditionFeed({ ledger, loadBaseline: trackService.loadBaseline, loadFunds: trackService.loadFunds, ...(fetchImpl ? { fetchImpl } : {}) });
   const registry = createIndicatorRegistry(ledger);
   const agent = createAgent({ ledger, ...(agentClient === undefined ? {} : { client: agentClient }), ...(fetchImpl ? { fetchImpl } : {}) });
   const jobs = new Map(); // jobId -> { status, startedAt, result?, error? } (in memory)
@@ -67,6 +69,20 @@ function createOfekRouter({ ledger = createLedger(), token = process.env.OFEK_AD
     ledger.persistent
       ? null
       : "אזהרה: אין מסד נתונים מחובר (DATABASE_URL) — הרשומה נשמרה בזיכרון בלבד ותימחק באתחול. אין לראות בה תיעוד קבוע.";
+
+  /* ---- data for the public edition: preview, approve, what is live ---- */
+  router.get("/edition-feed/preview", wrap(async (req, res) => {
+    const { bundle, hash } = await feed.build({ fresh: req.query.fresh === "1" });
+    res.json({ ok: true, hash, bundle, approved: await feed.latestApproved().then((a) => (a ? { approvedAt: a.approvedAt, bundleHash: a.bundleHash, same: a.bundleHash === hash } : null)) });
+  }));
+  router.post("/edition-feed/approve", wrap(async (req, res) => {
+    const b = req.body || {};
+    const entry = await feed.approve({ hash: b.hash, approval: b.approval });
+    res.status(201).json({ ok: true, id: entry.id, bundleHash: entry.bundleHash, approvedAt: entry.approvedAt, persistent: ledger.persistent });
+  }));
+  router.get("/edition-feed/approved", wrap(async (_req, res) => {
+    res.json({ ok: true, approved: await feed.latestApproved() });
+  }));
 
   router.get("/status", wrap(async (_req, res) => {
     res.json({
@@ -504,4 +520,34 @@ function createOfekRouter({ ledger = createLedger(), token = process.env.OFEK_AD
   return router;
 }
 
-module.exports = { createOfekRouter };
+/**
+ * Read-only feed for the public weekly edition. Its own token
+ * (OFEK_EDITION_TOKEN), separate from the admin token, and a single route
+ * that returns only the latest bundle Karin approved.
+ */
+function createEditionFeedRouter({ editionFeed, token = process.env.OFEK_EDITION_TOKEN, adminToken = process.env.OFEK_ADMIN_TOKEN } = {}) {
+  const router = express.Router();
+  // the edition's token must never also open the admin API
+  const sameAsAdmin = !!token && !!adminToken && tokenMatches(token, adminToken);
+  if (sameAsAdmin) console.error("ofek feed: OFEK_EDITION_TOKEN equals OFEK_ADMIN_TOKEN — the feed stays off until they differ");
+  router.use((req, res, next) => {
+    if (!token) return res.status(503).json({ ok: false, error: "OFEK_EDITION_TOKEN לא מוגדר" });
+    if (sameAsAdmin) return res.status(503).json({ ok: false, error: "מפתח המהדורה חייב להיות שונה ממפתח הניהול" });
+    const auth = req.headers.authorization || "";
+    if (!auth.startsWith("Bearer ") || !tokenMatches(auth.slice(7), token)) return res.status(401).json({ ok: false, error: "לא מורשה" });
+    next();
+  });
+  router.get("/edition", async (_req, res) => {
+    try {
+      const approved = await editionFeed.latestApproved();
+      res.set("Cache-Control", "no-store");
+      res.json({ ok: true, approved: approved ? { approvedAt: approved.approvedAt, bundleHash: approved.bundleHash } : null, bundle: approved ? approved.bundle : null });
+    } catch (err) {
+      console.error("ofek feed:", err);
+      res.status(500).json({ ok: false, error: "שגיאה פנימית" });
+    }
+  });
+  return router;
+}
+
+module.exports = { createOfekRouter, createEditionFeedRouter };

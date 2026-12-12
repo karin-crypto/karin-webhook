@@ -149,6 +149,17 @@
     <input id="approver" type="text" placeholder="karin">
     <div id="props" class="muted">—</div>
   </section>
+
+  <section class="card">
+    <div class="row" style="margin:0;justify-content:space-between">
+      <strong>נתונים למהדורה הכלכלית</strong>
+      <button class="secondary" id="edPreview">תצוגה מקדימה</button>
+    </div>
+    <p class="muted" style="margin:6px 0 0">רק נתונים שמותר לפרסם: תשואות רשמיות של רשות שוק ההון, תשואות אג"ח ממשלתי מבנק ישראל, מפת התרחישים והרקורד של מסלול כללי. בלי אומדנים, סיכויים, התרעות ותחזיות. המהדורה מציגה רק מה שאושר כאן.</p>
+    <p id="edStatus" class="muted" style="margin:8px 0 0"></p>
+    <div id="edOut"></div>
+    <button id="edApprove" hidden>אישור הנתונים האלה לפרסום במהדורה</button>
+  </section>
 </main>
 <script>
 (function () {
@@ -403,6 +414,37 @@
       await api(`/agent/proposals/${encodeURIComponent(id)}/decision`, { method: "POST", body: JSON.stringify({ decision: b.dataset.d, reason, approval: { approvedBy, approvedAt: new Date().toISOString() } }) });
       loadProps();
     } catch (e) { alert(e.message); }
+  });
+  // ---- data for the weekly edition: preview, then approve exactly what was shown ----
+  let edHash = null;
+  const edPct = (v) => (v == null ? "—" : `<bdi dir="ltr">${v}%</bdi>`);
+  $("edPreview").addEventListener("click", async () => {
+    $("edStatus").className = "muted"; $("edStatus").textContent = "מושך נתונים רשמיים…"; $("edApprove").hidden = true; edHash = null;
+    try {
+      const r = await api("/edition-feed/preview?fresh=1");
+      const b = r.bundle; const o = b.officialReturns;
+      const per = o.period.slice(4) + "/" + o.period.slice(0, 4);
+      $("edOut").innerHTML = `<h3 style="margin:12px 0 4px">תשואות רשמיות לפי סוג מסלול — ${esc(per)}</h3><table class="tbl"><tr><th>סוג מסלול</th><th>החודש</th><th>מתחילת השנה</th><th>3 שנים (לשנה)</th><th>5 שנים (לשנה)</th><th>דמי ניהול ממוצעים</th><th>מסלולים</th></tr>` +
+        o.rows.map((x) => `<tr><td>${esc(x.category)}</td><td class="num">${edPct(x.month)}</td><td class="num">${edPct(x.yearToDate)}</td><td class="num">${edPct(x.threeYearsAnnual)}</td><td class="num">${edPct(x.fiveYearsAnnual)}</td><td class="num">${edPct(x.averageFee)}</td><td class="num">${x.tracks}</td></tr>`).join("") + "</table>" +
+        `<p class="muted" style="margin:6px 0 0">${esc(o.basis)}. מקור: ${esc(o.source)}.</p>` +
+        (o.unavailable && o.unavailable.length ? `<p class="warn" style="margin:6px 0 0">לא זמין כרגע ולכן לא נכלל: ${esc(o.unavailable.map((d) => ({ gemel: "גמל-נט", pension: "פנסיה-נט", insurance: "ביטוח-נט" }[d] || d)).join(", "))}.</p>` : "") +
+        (Object.values(o.latestByDataset || {}).some((p) => p !== o.period) ? `<p class="muted" style="margin:6px 0 0">חלק מהמאגרים כבר פרסמו חודש מאוחר יותר; הטבלה מציגה את החודש שכולם פרסמו.</p>` : "") +
+        (b.israelYields ? `<p style="margin:10px 0 0">אג"ח ממשלתי בישראל (${esc(b.israelYields.asOf)}): 5 שנים ${edPct(b.israelYields.y5)}, 10 שנים ${edPct(b.israelYields.y10)}; ציפיות אינפלציה ל-10 שנים ${edPct(b.israelYields.inflationExpectation10y)}. מקור: ${esc(b.israelYields.source)}.</p>` : `<p class="warn" style="margin:10px 0 0">בנק ישראל לא זמין כרגע — תשואות האג"ח לא ייכללו.</p>`) +
+        `<p class="muted" style="margin:10px 0 0">כלול גם: מפת תרחישים ל-${b.scenarioMap.rows.length} סוגי מסלולים ו-${b.scenarioMap.scenarios.length} תרחישים, והרקורד של מסלול כללי מאז 1999. ${esc(b.excluded)}</p>`;
+      edHash = r.hash;
+      $("edStatus").textContent = r.approved ? (r.approved.same ? "הנתונים האלה כבר מאושרים ומוצגים במהדורה." : `במהדורה מוצגים נתונים שאושרו ב-${new Date(r.approved.approvedAt).toLocaleString("he-IL")}. הנתונים כאן חדשים יותר ועדיין לא אושרו.`) : "אף נתון עוד לא אושר למהדורה.";
+      $("edApprove").hidden = !!(r.approved && r.approved.same);
+    } catch (e) { $("edStatus").className = "warn"; $("edStatus").textContent = e.message; }
+  });
+  $("edApprove").addEventListener("click", async () => {
+    const approvedBy = $("approver").value.trim();
+    if (!approvedBy) { alert("נא למלא שם מאשר/ת (בחלק הצעות התחזית)"); return; }
+    if (!edHash || !confirm("לאשר את הנתונים שמוצגים כאן לפרסום במהדורה הכלכלית?")) return;
+    try {
+      await api("/edition-feed/approve", { method: "POST", body: JSON.stringify({ hash: edHash, approval: { approvedBy, approvedAt: new Date().toISOString() } }) });
+      $("edStatus").className = "muted"; $("edStatus").textContent = "אושר ונרשם ביומן. המהדורה תציג את הנתונים האלה.";
+      $("edApprove").hidden = true;
+    } catch (e) { $("edStatus").className = "warn"; $("edStatus").textContent = e.message; }
   });
 })();
 </script>
