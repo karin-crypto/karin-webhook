@@ -9,8 +9,8 @@
  *     on data.gov.il) — medians across the tracks of each type;
  *   - Israeli government bond yields and inflation expectations from the
  *     Bank of Israel;
- *   - the scenario map (how a given market move translated into each track
- *     type, from each type's historical sensitivity);
+ *   - optionally (off by default, OFEK_EDITION_SCENARIO_MAP=1) the scenario map:
+ *     how a given market move translated into each track type;
  *   - the record of the median general track since 1999 (official data).
  * It never includes early estimates, decline probabilities, warnings or
  * forecasts, and nothing derived from the index closes whose licence does
@@ -60,6 +60,9 @@ const SCENARIO_CATEGORIES = [
   "ביטוח · כללי",
 ];
 const MIN_TRACKS = 5;
+// The scenario map is derived from monthly closes of market indices whose licence may not
+// cover publication, so it is left out of the bundle unless explicitly switched on.
+const BASELINE_MAX_AGE_DAYS = 45;
 
 const SOURCES = [
   { id: "cma_gemelnet", name: "רשות שוק ההון — גמל-נט, פנסיה-נט, ביטוח-נט (data.gov.il)", rating: "A" },
@@ -115,9 +118,10 @@ async function officialReturnsByType({ categoryOf, fetchImpl = fetch } = {}) {
       byCat.get(cat).push(r);
     }
   }
+  const missing = [];
   const rows = EDITION_CATEGORIES.map((cat) => {
     const recs = (byCat.get(cat) || []).filter((r) => Number(r.REPORT_PERIOD) === period && Number.isFinite(num(r.MONTHLY_YIELD)));
-    if (recs.length < MIN_TRACKS) return null;
+    if (recs.length < MIN_TRACKS) { missing.push({ category: cat, tracks: recs.length }); return null; }
     const pick = (f) => round(median(recs.map((r) => num(r[f]))));
     const count = (f) => recs.filter((r) => Number.isFinite(num(r[f]))).length;
     const [product, type] = cat.split(" · ");
@@ -134,6 +138,7 @@ async function officialReturnsByType({ categoryOf, fetchImpl = fetch } = {}) {
     period: String(period),
     latestByDataset: Object.fromEntries(Object.entries(latest).map(([k, v]) => [k, String(v)])),
     unavailable: [...new Set(unavailable)],
+    completeness: { expected: EDITION_CATEGORIES.length, present: rows.length, minTracks: MIN_TRACKS, categories: EDITION_CATEGORIES, missing },
     rows,
   };
 }
@@ -141,6 +146,8 @@ async function officialReturnsByType({ categoryOf, fetchImpl = fetch } = {}) {
 function scenarioMap(baseline) {
   const cats = SCENARIO_CATEGORIES.map((c) => baseline.categories.find((x) => x.category === c)).filter(Boolean);
   return {
+    label: "המחשה משוערת, לא תחזית",
+    baseline: { computedAt: baseline.computedAt || null, dataThrough: baseline.dataThrough || null },
     scenarios: Object.entries(tm.SCENARIOS).map(([key, s]) => ({ key, description: s.he })),
     rows: cats.map((c) => ({ category: c.category, impacts: Object.fromEntries(Object.keys(tm.SCENARIOS).map((k) => [k, round(tm.scenarioImpact(c, k).impact, 1)])) })),
     note: "השפעה משוערת בנקודות אחוז אם התרחיש מתממש בתוך חודש, לפי הרגישות של כל סוג מסלול בחמש השנים האחרונות. חישוב לפי העבר, לא תחזית.",
@@ -156,11 +163,35 @@ function generalTrackRecord() {
   };
 }
 
+/**
+ * Reasons a bundle must not be approved. An empty list means it is complete.
+ * Checked on the server at approval time; there is no way to override it.
+ */
+function approvalBlockers(bundle, today = new Date()) {
+  const out = [];
+  const o = bundle && bundle.officialReturns;
+  if (!o || !Array.isArray(o.rows)) return ["חסרות התשואות הרשמיות"];
+  const c = o.completeness;
+  if (!c || c.present !== c.expected || o.rows.length !== EDITION_CATEGORIES.length) {
+    const names = ((c && c.missing) || []).map((m) => `${m.category} (${m.tracks} מסלולים)`).join("; ");
+    out.push(`חסרים סוגי מסלולים: ${o.rows.length} מתוך ${EDITION_CATEGORIES.length}${names ? ` — ${names}` : ""}`);
+  }
+  if (o.unavailable && o.unavailable.length) out.push(`מאגרים של רשות שוק ההון לא זמינים: ${o.unavailable.join(", ")}`);
+  if (!bundle.israelYields) out.push("חסרים נתוני בנק ישראל (תשואות אג\"ח וציפיות אינפלציה)");
+  const sm = bundle.scenarioMap;
+  if (sm) {
+    const at = sm.baseline && sm.baseline.computedAt ? Date.parse(sm.baseline.computedAt) : NaN;
+    if (!Number.isFinite(at)) out.push("לא ידוע תאריך החישוב של מפת התרחישים");
+    else if ((today.getTime() - at) / 864e5 > BASELINE_MAX_AGE_DAYS) out.push(`בסיס מפת התרחישים ישן מ-${BASELINE_MAX_AGE_DAYS} יום (חושב ב-${sm.baseline.computedAt})`);
+  }
+  return out;
+}
+
 function hashBundle(bundle) {
   return crypto.createHash("sha256").update(canonical(bundle)).digest("hex");
 }
 
-function createEditionFeed({ ledger, loadBaseline, loadFunds, fetchImpl = fetch, now = () => new Date() } = {}) {
+function createEditionFeed({ ledger, loadBaseline, loadFunds, fetchImpl = fetch, now = () => new Date(), includeScenarioMap = process.env.OFEK_EDITION_SCENARIO_MAP === "1" } = {}) {
   let cache = null; // { at, bundle, hash }
 
   const categoryOf = (() => {
@@ -171,8 +202,10 @@ function createEditionFeed({ ledger, loadBaseline, loadFunds, fetchImpl = fetch,
     };
   })();
 
+  const withBlockers = (c) => { const blockers = approvalBlockers(c.bundle, now()); return { ...c, blockers, approvable: blockers.length === 0 }; };
+
   async function build({ fresh = false } = {}) {
-    if (!fresh && cache && now().getTime() - cache.at < CACHE_MS) return cache;
+    if (!fresh && cache && now().getTime() - cache.at < CACHE_MS) return withBlockers(cache);
     const [official, yields] = await Promise.all([
       officialReturnsByType({ categoryOf, fetchImpl }),
       market.fetchYieldCurve({ fetchImpl, today: now() }).catch(() => null),
@@ -181,20 +214,22 @@ function createEditionFeed({ ledger, loadBaseline, loadFunds, fetchImpl = fetch,
       version: 1,
       officialReturns: { ...official, basis: "חציון המסלולים מכל סוג, תשואה ברוטו לפני דמי ניהול, כפי שדווחה לרשות שוק ההון", source: SOURCES[0].name },
       israelYields: yields ? { asOf: yields.asOf, y5: round(yields.y5), y10: round(yields.y10), inflationExpectation10y: round(yields.inflation), source: SOURCES[1].name } : null,
-      scenarioMap: scenarioMap(loadBaseline()),
+      scenarioMap: includeScenarioMap ? scenarioMap(loadBaseline()) : null,
       generalTrackRecord: generalTrackRecord(),
       sources: SOURCES,
       excluded: "לא כלול: אומדנים מוקדמים, סיכויים לירידה, התרעות ותחזיות — אלה נשארים לשימוש פנימי.",
       disclaimer: "מידע כללי בלבד. אינו ייעוץ או המלצה, ואינו מביא בחשבון את צרכיכם האישיים. תשואת עבר אינה מבטיחה תשואה בעתיד.",
     };
     cache = { at: now().getTime(), bundle, hash: hashBundle(bundle) };
-    return cache;
+    return withBlockers(cache);
   }
 
   async function approve({ hash, approval } = {}) {
     const ap = requireApproval(approval, "אישור נתונים למהדורה");
     if (!/^[0-9a-f]{64}$/.test(String(hash || ""))) throw new LedgerError("hash: מזהה הנתונים שאושרו בתצוגה המקדימה");
     if (!cache || cache.hash !== hash) throw new LedgerError("הנתונים השתנו מאז התצוגה המקדימה. יש לרענן את התצוגה ולאשר שוב.", 409);
+    const blockers = approvalBlockers(cache.bundle, now());
+    if (blockers.length) throw new LedgerError(`אי אפשר לאשר חבילה חלקית. ${blockers.join(". ")}.`, 422);
     const bundle = cache.bundle;
     return ledger.appendEntry(() => ({
       id: `ed_${crypto.randomUUID()}`, type: "edition_feed_approved", recordedAt: now().toISOString(),
@@ -211,4 +246,4 @@ function createEditionFeed({ ledger, loadBaseline, loadFunds, fetchImpl = fetch,
   return { build, approve, latestApproved };
 }
 
-module.exports = { createEditionFeed, officialReturnsByType, hashBundle, EDITION_CATEGORIES, SCENARIO_CATEGORIES };
+module.exports = { createEditionFeed, officialReturnsByType, hashBundle, approvalBlockers, BASELINE_MAX_AGE_DAYS, EDITION_CATEGORIES, SCENARIO_CATEGORIES };
