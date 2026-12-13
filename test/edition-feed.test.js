@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
 const express = require("express");
 
 const { createLedger, memoryBackend } = require("../ofek/ledger");
-const { createEditionFeed, EDITION_CATEGORIES } = require("../ofek/edition-feed");
+const { createEditionFeed, EDITION_CATEGORIES, approvalBlockers } = require("../ofek/edition-feed");
 const { createOfekRouter, createEditionFeedRouter } = require("../ofek/routes");
 const { RESOURCES } = require("../ofek/connectors/gemelnet");
 const market = require("../ofek/connectors/market");
@@ -46,10 +46,11 @@ function fakeFetch() {
   };
 }
 
+const NOW = new Date("2026-12-13T08:00:00Z"); // a fixed "today", so the freshness limits do not depend on the real date
 const make = (over = {}) => {
   market._clearCache();
   const ledger = createLedger({ backend: memoryBackend() });
-  const feed = createEditionFeed({ ledger, loadBaseline: trackService.loadBaseline, loadFunds: () => FUNDS, fetchImpl: fakeFetch(), ...over });
+  const feed = createEditionFeed({ ledger, loadBaseline: trackService.loadBaseline, loadFunds: () => FUNDS, fetchImpl: fakeFetch(), now: () => NOW, ...over });
   return { ledger, feed };
 };
 const approval = { approvedBy: "karin", approvedAt: "2026-12-12T10:00:00Z" };
@@ -66,11 +67,11 @@ EDITION_CATEGORIES.forEach((cat, i) => {
   }
 });
 const BOI_CSV = ["SERIES_CODE,TIME_PERIOD,OBS_VALUE", "ZC_TSB_ZND_05Y_MA,2026-11,3.9", "ZC_TSB_ZND_10Y_MA,2026-11,4.3", "EXP_EXB_ZD_10Y_MA,2026-11,2.4"].join("\n");
-function fullFetch({ boi = true, down = [] } = {}) {
+function fullFetch({ boi = true, down = [], csv = BOI_CSV } = {}) {
   const byResource = Object.fromEntries(Object.entries(RESOURCES).map(([ds, id]) => [id, ds]));
   return async (url) => {
     const u = new URL(url);
-    if (u.hostname.endsWith("boi.gov.il")) return boi ? { ok: true, status: 200, text: async () => BOI_CSV } : { ok: false, status: 503, text: async () => "" };
+    if (u.hostname.endsWith("boi.gov.il")) return boi ? { ok: true, status: 200, text: async () => csv } : { ok: false, status: 503, text: async () => "" };
     const ds = byResource[u.searchParams.get("resource_id")];
     if (u.hostname !== "data.gov.il" || down.includes(ds)) return { ok: false, status: 503, json: async () => ({}), text: async () => "" };
     if (u.searchParams.get("sort")) return { ok: true, json: async () => ({ success: true, result: { records: [{ REPORT_PERIOD: 202610 }], total: 1 } }) };
@@ -276,4 +277,83 @@ test("edition feed routes: preview reports blockers, approve of a partial bundle
   } finally {
     server.close();
   }
+});
+
+const completeBundle = async () => structuredClone((await makeFull().feed.build()).bundle);
+
+test("approval blockers: the complete bundle has none", async () => {
+  assert.deepEqual(approvalBlockers(await completeBundle(), NOW), []);
+});
+
+test("approval blockers: a missing dataset blocks on its own (independent of the missing-types check)", async () => {
+  const b = await completeBundle();
+  b.officialReturns.unavailable = ["pension"]; // every row is present, only the dataset is reported as down
+  const blockers = approvalBlockers(b, NOW);
+  assert.equal(blockers.length, 1);
+  assert.match(blockers[0], /מאגרים של רשות שוק ההון לא זמינים: pension/);
+});
+
+test("approval blockers: missing inflation expectations, monthly return or year-to-date return", async () => {
+  let b = await completeBundle();
+  b.israelYields.inflationExpectation10y = null;
+  assert.deepEqual(approvalBlockers(b, NOW).map((t) => /ציפיות אינפלציה/.test(t)), [true]);
+  b = await completeBundle();
+  b.officialReturns.rows[2].month = null;
+  b.officialReturns.rows[3].yearToDate = null;
+  const t = approvalBlockers(b, NOW);
+  assert.equal(t.length, 2);
+  assert.ok(t.some((x) => x.includes("חסרה תשואה חודשית") && x.includes(b.officialReturns.rows[2].category)));
+  assert.ok(t.some((x) => x.includes("חסרה תשואה מתחילת השנה") && x.includes(b.officialReturns.rows[3].category)));
+  // through the real feed: Bank of Israel answers without the inflation series
+  const csv = ["SERIES_CODE,TIME_PERIOD,OBS_VALUE", "ZC_TSB_ZND_05Y_MA,2026-11,3.9", "ZC_TSB_ZND_10Y_MA,2026-11,4.3"].join("\n");
+  const { feed } = makeFull({ fetchImpl: fullFetch({ csv }) });
+  const built = await feed.build();
+  assert.equal(built.approvable, false);
+  await assert.rejects(feed.approve({ hash: built.hash, approval }), (e) => e.status === 422 && /ציפיות אינפלציה/.test(e.message));
+});
+
+test("approval blockers: official data and Bank of Israel data older than 90 days", async () => {
+  // official month 10/2026 ends on 31.10: 43 days old on 13.12 (fine), 125 days old on 05.03.2027 (too old)
+  assert.deepEqual(approvalBlockers(await completeBundle(), new Date("2026-12-13T08:00:00Z")), []);
+  const late = approvalBlockers(await completeBundle(), new Date("2027-03-05T08:00:00Z")); // BoI month 11/2026 ends 30.11: 95 days
+  assert.ok(late.some((t) => /הנתונים הרשמיים ישנים מ-90 יום/.test(t)));
+  assert.ok(late.some((t) => /נתוני בנק ישראל ישנים מ-90 יום/.test(t)));
+  // exactly the limit: 31.10 + 90 days = 29.01.2027 passes, the next day does not
+  assert.equal(approvalBlockers(await completeBundle(), new Date("2027-01-29T00:00:00Z")).filter((t) => /הנתונים הרשמיים ישנים/.test(t)).length, 0);
+  assert.equal(approvalBlockers(await completeBundle(), new Date("2027-01-30T00:00:00Z")).filter((t) => /הנתונים הרשמיים ישנים/.test(t)).length, 1);
+  // stale Bank of Israel only, through the real feed
+  const csv = ["SERIES_CODE,TIME_PERIOD,OBS_VALUE", "ZC_TSB_ZND_05Y_MA,2026-05,3.9", "ZC_TSB_ZND_10Y_MA,2026-05,4.3", "EXP_EXB_ZD_10Y_MA,2026-05,2.4"].join("\n");
+  const { feed } = makeFull({ fetchImpl: fullFetch({ csv }) });
+  const b = await feed.build();
+  assert.equal(b.approvable, false);
+  assert.deepEqual(b.blockers.map((t) => /נתוני בנק ישראל ישנים/.test(t)), [true]);
+  // unreadable dates are refused too
+  const x = await completeBundle();
+  x.officialReturns.period = "abc"; x.israelYields.asOf = null;
+  const bl = approvalBlockers(x, NOW);
+  assert.ok(bl.some((t) => /חודש הדיווח/.test(t)) && bl.some((t) => /תאריך נתוני בנק ישראל/.test(t)));
+});
+
+test("edition feed: a preview can be approved only within an hour", async () => {
+  let t = new Date("2026-12-13T08:00:00Z");
+  const { feed, ledger } = makeFull({ now: () => t });
+  const b = await feed.build();
+  t = new Date(t.getTime() + 59 * 60e3);
+  assert.equal((await feed.build()).approvable, true); // still within the hour
+  // an hour and a minute later: the preview is shown as not approvable and the server answers 409
+  t = new Date(new Date("2026-12-13T08:00:00Z").getTime() + 61 * 60e3);
+  const old = await feed.build(); // served from the cache, which is older than an hour
+  assert.equal(old.approvable, false);
+  assert.ok(old.blockers.some((x) => /בת יותר משעה/.test(x)));
+  await assert.rejects(feed.approve({ hash: b.hash, approval }), (e) => e.status === 409 && /שעה אחת/.test(e.message));
+  assert.equal((await ledger.entries()).length, 0);
+  // refreshing gives a new preview that can be approved
+  const fresh = await feed.build({ fresh: true });
+  assert.equal(fresh.approvable, true);
+  assert.equal((await feed.approve({ hash: fresh.hash, approval })).type, "edition_feed_approved");
+  // and approval at 59 minutes works
+  const t0 = new Date("2026-12-13T09:00:00Z"); let t2 = t0;
+  const again = makeFull({ now: () => t2 });
+  const c = await again.feed.build(); t2 = new Date(t0.getTime() + 59 * 60e3);
+  assert.equal((await again.feed.approve({ hash: c.hash, approval })).type, "edition_feed_approved");
 });

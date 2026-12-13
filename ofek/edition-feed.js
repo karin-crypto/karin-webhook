@@ -63,6 +63,10 @@ const MIN_TRACKS = 5;
 // The scenario map is derived from monthly closes of market indices whose licence may not
 // cover publication, so it is left out of the bundle unless explicitly switched on.
 const BASELINE_MAX_AGE_DAYS = 45;
+// Official and Bank of Israel data older than this (from the end of the month they describe) is not approved.
+const FRESHNESS_MAX_DAYS = 90;
+// A preview can be approved only within an hour of being built.
+const PREVIEW_MAX_AGE_MS = 3600e3;
 
 const SOURCES = [
   { id: "cma_gemelnet", name: "רשות שוק ההון — גמל-נט, פנסיה-נט, ביטוח-נט (data.gov.il)", rating: "A" },
@@ -163,21 +167,46 @@ function generalTrackRecord() {
   };
 }
 
+/** Days from the last day of a YYYYMM / YYYY-MM month to `today`; null when the month cannot be read. */
+function monthAgeDays(value, today) {
+  const m = /^(\d{4})-?(\d{2})$/.exec(String(value == null ? "" : value));
+  if (!m || Number(m[2]) < 1 || Number(m[2]) > 12) return null;
+  const end = Date.UTC(Number(m[1]), Number(m[2]), 0); // day 0 of the next month = last day of this one
+  return (today.getTime() - end) / 864e5;
+}
+
 /**
  * Reasons a bundle must not be approved. An empty list means it is complete.
  * Checked on the server at approval time; there is no way to override it.
+ * `builtAt` (ms) is when the preview was built; omit it to skip the age check.
  */
-function approvalBlockers(bundle, today = new Date()) {
+function approvalBlockers(bundle, today = new Date(), builtAt = null) {
   const out = [];
+  if (builtAt !== null && today.getTime() - builtAt > PREVIEW_MAX_AGE_MS) out.push("התצוגה המקדימה בת יותר משעה. יש לרענן אותה לפני האישור");
   const o = bundle && bundle.officialReturns;
-  if (!o || !Array.isArray(o.rows)) return ["חסרות התשואות הרשמיות"];
+  if (!o || !Array.isArray(o.rows)) return [...out, "חסרות התשואות הרשמיות"];
   const c = o.completeness;
   if (!c || c.present !== c.expected || o.rows.length !== EDITION_CATEGORIES.length) {
     const names = ((c && c.missing) || []).map((m) => `${m.category} (${m.tracks} מסלולים)`).join("; ");
     out.push(`חסרים סוגי מסלולים: ${o.rows.length} מתוך ${EDITION_CATEGORIES.length}${names ? ` — ${names}` : ""}`);
   }
   if (o.unavailable && o.unavailable.length) out.push(`מאגרים של רשות שוק ההון לא זמינים: ${o.unavailable.join(", ")}`);
-  if (!bundle.israelYields) out.push("חסרים נתוני בנק ישראל (תשואות אג\"ח וציפיות אינפלציה)");
+  const noMonth = o.rows.filter((r) => !Number.isFinite(r.month)).map((r) => r.category);
+  if (noMonth.length) out.push(`חסרה תשואה חודשית: ${noMonth.join("; ")}`);
+  const noYtd = o.rows.filter((r) => !Number.isFinite(r.yearToDate)).map((r) => r.category);
+  if (noYtd.length) out.push(`חסרה תשואה מתחילת השנה: ${noYtd.join("; ")}`);
+  const age = monthAgeDays(o.period, today);
+  if (age === null) out.push("לא ידוע חודש הדיווח של הנתונים הרשמיים");
+  else if (age > FRESHNESS_MAX_DAYS) out.push(`הנתונים הרשמיים ישנים מ-${FRESHNESS_MAX_DAYS} יום (חודש דיווח ${o.period})`);
+  const y = bundle.israelYields;
+  if (!y) out.push("חסרים נתוני בנק ישראל (תשואות אג\"ח וציפיות אינפלציה)");
+  else {
+    if (!Number.isFinite(y.inflationExpectation10y)) out.push("חסרות ציפיות אינפלציה לעשר שנים (בנק ישראל)");
+    if (!Number.isFinite(y.y5) || !Number.isFinite(y.y10)) out.push("חסרות תשואות אג\"ח ממשלתי (בנק ישראל)");
+    const yAge = monthAgeDays(y.asOf, today);
+    if (yAge === null) out.push("לא ידוע תאריך נתוני בנק ישראל");
+    else if (yAge > FRESHNESS_MAX_DAYS) out.push(`נתוני בנק ישראל ישנים מ-${FRESHNESS_MAX_DAYS} יום (נכון ל-${y.asOf})`);
+  }
   const sm = bundle.scenarioMap;
   if (sm) {
     const at = sm.baseline && sm.baseline.computedAt ? Date.parse(sm.baseline.computedAt) : NaN;
@@ -202,7 +231,7 @@ function createEditionFeed({ ledger, loadBaseline, loadFunds, fetchImpl = fetch,
     };
   })();
 
-  const withBlockers = (c) => { const blockers = approvalBlockers(c.bundle, now()); return { ...c, blockers, approvable: blockers.length === 0 }; };
+  const withBlockers = (c) => { const blockers = approvalBlockers(c.bundle, now(), c.at); return { ...c, blockers, approvable: blockers.length === 0 }; };
 
   async function build({ fresh = false } = {}) {
     if (!fresh && cache && now().getTime() - cache.at < CACHE_MS) return withBlockers(cache);
@@ -228,7 +257,8 @@ function createEditionFeed({ ledger, loadBaseline, loadFunds, fetchImpl = fetch,
     const ap = requireApproval(approval, "אישור נתונים למהדורה");
     if (!/^[0-9a-f]{64}$/.test(String(hash || ""))) throw new LedgerError("hash: מזהה הנתונים שאושרו בתצוגה המקדימה");
     if (!cache || cache.hash !== hash) throw new LedgerError("הנתונים השתנו מאז התצוגה המקדימה. יש לרענן את התצוגה ולאשר שוב.", 409);
-    const blockers = approvalBlockers(cache.bundle, now());
+    if (now().getTime() - cache.at > PREVIEW_MAX_AGE_MS) throw new LedgerError("התצוגה המקדימה בתוקף לשעה אחת ופגה. יש לרענן אותה ולאשר שוב.", 409);
+    const blockers = approvalBlockers(cache.bundle, now(), cache.at);
     if (blockers.length) throw new LedgerError(`אי אפשר לאשר חבילה חלקית. ${blockers.join(". ")}.`, 422);
     const bundle = cache.bundle;
     return ledger.appendEntry(() => ({
@@ -246,4 +276,4 @@ function createEditionFeed({ ledger, loadBaseline, loadFunds, fetchImpl = fetch,
   return { build, approve, latestApproved };
 }
 
-module.exports = { createEditionFeed, officialReturnsByType, hashBundle, approvalBlockers, BASELINE_MAX_AGE_DAYS, EDITION_CATEGORIES, SCENARIO_CATEGORIES };
+module.exports = { createEditionFeed, officialReturnsByType, hashBundle, approvalBlockers, BASELINE_MAX_AGE_DAYS, FRESHNESS_MAX_DAYS, PREVIEW_MAX_AGE_MS, EDITION_CATEGORIES, SCENARIO_CATEGORIES };

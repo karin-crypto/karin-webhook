@@ -37,6 +37,12 @@
   .hit:hover { border-color: var(--accent); }
   .tbl { border-collapse:collapse; width:100%; margin-top:8px; font-size:.95rem; }
   .tbl td, .tbl th { border-bottom:1px solid var(--line); padding:6px 8px; text-align:right; }
+  #edOut { min-width:0; max-width:100%; }
+  .tblwrap { overflow-x:auto; -webkit-overflow-scrolling:touch; max-width:100%; }
+  .tblwrap .tbl { min-width:560px; }
+  .swipe { display:none; margin:4px 0 0; }
+  @media (max-width: 640px) { .swipe { display:block; } }
+  .hashbox { direction:ltr; text-align:left; font-family:ui-monospace,Menlo,Consolas,monospace; font-size:.95rem; line-height:1.5; background:rgba(127,127,127,.12); border-radius:8px; padding:8px 10px; margin:4px 0 8px; overflow-wrap:anywhere; user-select:all; }
   .tbl td.num { direction:ltr; text-align:left; font-variant-numeric: tabular-nums; white-space:nowrap; }
   .copybox { white-space:pre-wrap; border:1px dashed var(--line); border-radius:8px; padding:12px; margin-top:8px; background: color-mix(in srgb, var(--accent) 6%, transparent); }
   .neg { color: var(--bad); } .posv { color: var(--accent); }
@@ -433,16 +439,17 @@
         if (!x) { const m = ((c && c.missing) || []).find((q) => q.category === cat); return `<tr><td>${esc(cat)}</td><td colspan="6" class="warn">חסר${m ? ` — ${m.tracks} מסלולים (נדרשים לפחות ${c.minTracks})` : ""}</td></tr>`; }
         return `<tr><td>${esc(x.category)}</td><td class="num">${edPct(x.month)}</td><td class="num">${edPct(x.yearToDate)}</td><td class="num">${edPct(x.threeYearsAnnual)}</td><td class="num">${edPct(x.fiveYearsAnnual)}</td><td class="num">${edPct(x.averageFee)}</td><td class="num">${x.tracks}</td></tr>`;
       }).join("");
+      const hashLines = (r.hash.match(/.{1,16}/g) || []).map(esc).join("<br>");
       const sm = b.scenarioMap;
       const smHtml = sm
-        ? `<h3 style="margin:14px 0 4px">מפת תרחישים — ${esc(sm.label)}</h3><p class="muted" style="margin:0 0 6px">בסיס החישוב: ${esc(sm.baseline.computedAt || "לא ידוע")} (נתונים עד ${esc(sm.baseline.dataThrough || "לא ידוע")}). ${esc(sm.note)}</p><table class="tbl"><tr><th>סוג מסלול</th>${sm.scenarios.map((s) => `<th>${esc(s.description)}</th>`).join("")}</tr>` +
-          sm.rows.map((x) => `<tr><td>${esc(x.category)}</td>${sm.scenarios.map((s) => `<td class="num">${edPct(x.impacts[s.key])}</td>`).join("")}</tr>`).join("") + "</table>"
+        ? `<h3 style="margin:14px 0 4px">מפת תרחישים — ${esc(sm.label)}</h3><p class="muted" style="margin:0 0 6px">בסיס החישוב: ${esc(sm.baseline.computedAt || "לא ידוע")} (נתונים עד ${esc(sm.baseline.dataThrough || "לא ידוע")}). ${esc(sm.note)}</p><div class="swipe muted">אפשר להחליק הצידה לראות את כל העמודות</div><div class="tblwrap"><table class="tbl"><tr><th>סוג מסלול</th>${sm.scenarios.map((s) => `<th>${esc(s.description)}</th>`).join("")}</tr>` +
+          sm.rows.map((x) => `<tr><td>${esc(x.category)}</td>${sm.scenarios.map((s) => `<td class="num">${edPct(x.impacts[s.key])}</td>`).join("")}</tr>`).join("") + "</table></div>"
         : `<p class="muted" style="margin:14px 0 0">מפת התרחישים לא נכללת בחבילה (עד בירור רישוי).</p>`;
       $("edOut").innerHTML =
-        `<div style="margin:0 0 8px"><strong>גיבוב (SHA-256):</strong> <code dir="ltr" id="edHashTxt" style="word-break:break-all">${esc(r.hash)}</code> <button type="button" id="edCopy">העתק</button></div>` +
+        `<div style="margin:0 0 8px"><strong>גיבוב (SHA-256):</strong><div class="hashbox" id="edHashTxt">${hashLines}</div><button type="button" id="edCopy">העתק גיבוב</button></div>`+
         `<p style="margin:0 0 6px">סוגי מסלולים: <strong>${o.rows.length} מתוך ${cats.length}</strong></p>` +
         (r.blockers && r.blockers.length ? `<div class="warn" style="margin:0 0 8px"><strong>אי אפשר לאשר את החבילה:</strong><ul style="margin:4px 0 0">${r.blockers.map((t) => `<li>${esc(t)}</li>`).join("")}</ul></div>` : `<p style="margin:0 0 6px">החבילה שלמה ומוכנה לבדיקה ולאישור.</p>`) +
-        `<h3 style="margin:12px 0 4px">תשואות רשמיות לפי סוג מסלול — ${esc(per)}</h3><table class="tbl"><tr><th>סוג מסלול</th><th>החודש</th><th>מתחילת השנה</th><th>3 שנים (לשנה)</th><th>5 שנים (לשנה)</th><th>דמי ניהול ממוצעים</th><th>מסלולים</th></tr>` + rowsHtml + "</table>" +
+        `<h3 style="margin:12px 0 4px">תשואות רשמיות לפי סוג מסלול — ${esc(per)}</h3><div class="swipe muted">אפשר להחליק הצידה לראות את כל העמודות</div><div class="tblwrap"><table class="tbl"><tr><th>סוג מסלול</th><th>החודש</th><th>מתחילת השנה</th><th>3 שנים (לשנה)</th><th>5 שנים (לשנה)</th><th>דמי ניהול ממוצעים</th><th>מסלולים</th></tr>` + rowsHtml + "</table></div>" +
         `<p class="muted" style="margin:6px 0 0">${esc(o.basis)}. מקור: ${esc(o.source)}. חודש הדיווח האחרון בכל מאגר — ${esc(dates)}.</p>` +
         (o.unavailable && o.unavailable.length ? `<p class="warn" style="margin:6px 0 0">לא זמין כרגע ולכן לא נכלל: ${esc(o.unavailable.map(dsName).join(", "))}.</p>` : "") +
         (Object.values(o.latestByDataset || {}).some((p) => p !== o.period) ? `<p class="muted" style="margin:6px 0 0">חלק מהמאגרים כבר פרסמו חודש מאוחר יותר; הטבלה מציגה את החודש שכולם פרסמו.</p>` : "") +
