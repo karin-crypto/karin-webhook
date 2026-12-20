@@ -12,12 +12,14 @@
  *   - Verify token: must match WHATSAPP_VERIFY_TOKEN
  *   - Subscribe to the "messages" webhook field
  *
- * Required env to actually send replies:
+ * Required env to receive messages and send replies:
  *   WHATSAPP_VERIFY_TOKEN      any string you choose (used in the handshake)
  *   WHATSAPP_TOKEN             access token for the Graph API
  *   WHATSAPP_PHONE_NUMBER_ID   the sending phone number's ID
+ *   WHATSAPP_APP_SECRET        Meta app secret; every inbound POST must carry a
+ *                              matching X-Hub-Signature-256. If unset, all
+ *                              inbound posts are rejected.
  * Optional:
- *   WHATSAPP_APP_SECRET        enables X-Hub-Signature-256 verification
  *   WHATSAPP_API_VERSION       Graph API version (default v21.0)
  */
 
@@ -33,7 +35,10 @@ const {
 } = process.env;
 
 const whatsappConfigured = Boolean(
-  WHATSAPP_VERIFY_TOKEN && WHATSAPP_TOKEN && WHATSAPP_PHONE_NUMBER_ID
+  WHATSAPP_VERIFY_TOKEN &&
+    WHATSAPP_TOKEN &&
+    WHATSAPP_PHONE_NUMBER_ID &&
+    WHATSAPP_APP_SECRET
 );
 
 // Dedupe message IDs — Meta retries deliveries and may resend the same message.
@@ -48,10 +53,12 @@ function alreadyProcessed(id) {
   return false;
 }
 
+// Without an app secret no inbound post can be authenticated, so the webhook
+// stays closed rather than open.
 function verifySignature(req) {
-  if (!WHATSAPP_APP_SECRET) return true; // verification not configured -> allow
+  if (!WHATSAPP_APP_SECRET) return false;
   const sig = req.get("x-hub-signature-256");
-  if (!sig || !req.rawBody) return false;
+  if (!sig || !Buffer.isBuffer(req.rawBody)) return false;
   const expected =
     "sha256=" +
     crypto.createHmac("sha256", WHATSAPP_APP_SECRET).update(req.rawBody).digest("hex");
@@ -103,10 +110,18 @@ function registerWhatsApp(app, store) {
   // 2. Inbound messages
   app.post("/webhook/whatsapp", async (req, res) => {
     if (!verifySignature(req)) return res.sendStatus(403);
+    // Act only on the bytes the signature covers, not on whatever a body
+    // parser placed in req.body.
+    let body;
+    try {
+      body = JSON.parse(req.rawBody.toString("utf8"));
+    } catch {
+      return res.sendStatus(400);
+    }
     res.sendStatus(200); // ack fast so Meta doesn't retry
 
     try {
-      const value = req.body?.entry?.[0]?.changes?.[0]?.value;
+      const value = body?.entry?.[0]?.changes?.[0]?.value;
       const msg = value?.messages?.[0];
       if (!msg || msg.type !== "text") return; // ignore statuses / non-text
       if (alreadyProcessed(msg.id)) return;
