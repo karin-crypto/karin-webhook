@@ -13,7 +13,8 @@
  *   - Subscribe to the "messages" webhook field
  *
  * Required env to actually send replies:
- *   WHATSAPP_VERIFY_TOKEN      any string you choose (used in the handshake)
+ *   WHATSAPP_VERIFY_TOKEN      a non-empty secret you choose (used in the handshake;
+ *                              the handshake is refused while it is unset or blank)
  *   WHATSAPP_TOKEN             access token for the Graph API
  *   WHATSAPP_PHONE_NUMBER_ID   the sending phone number's ID
  * Optional:
@@ -32,9 +33,20 @@ const {
   WHATSAPP_API_VERSION = "v21.0",
 } = process.env;
 
+// A blank verify token would let anyone complete the handshake, so it counts as unset.
+const verifyTokenSet =
+  typeof WHATSAPP_VERIFY_TOKEN === "string" && WHATSAPP_VERIFY_TOKEN.trim() !== "";
+
 const whatsappConfigured = Boolean(
-  WHATSAPP_VERIFY_TOKEN && WHATSAPP_TOKEN && WHATSAPP_PHONE_NUMBER_ID
+  verifyTokenSet && WHATSAPP_TOKEN && WHATSAPP_PHONE_NUMBER_ID
 );
+
+function verifyTokenMatches(presented) {
+  if (!verifyTokenSet || typeof presented !== "string") return false;
+  const a = crypto.createHash("sha256").update(presented).digest();
+  const b = crypto.createHash("sha256").update(WHATSAPP_VERIFY_TOKEN).digest();
+  return crypto.timingSafeEqual(a, b);
+}
 
 // Dedupe message IDs — Meta retries deliveries and may resend the same message.
 const seenMessages = new Set();
@@ -94,10 +106,22 @@ function registerWhatsApp(app, store) {
     const mode = req.query["hub.mode"];
     const token = req.query["hub.verify_token"];
     const challenge = req.query["hub.challenge"];
-    if (mode === "subscribe" && token === WHATSAPP_VERIFY_TOKEN) {
-      return res.status(200).send(challenge);
+    if (
+      mode === "subscribe" &&
+      typeof challenge === "string" &&
+      verifyTokenMatches(token)
+    ) {
+      // The challenge is attacker-controllable text on the site's origin: never let it render.
+      res.set({
+        "Content-Type": "text/plain; charset=utf-8",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+        "Cache-Control": "no-store",
+      });
+      return res.status(200).end(challenge);
     }
-    return res.sendStatus(403);
+    res.set("X-Content-Type-Options", "nosniff");
+    return res.status(403).type("text/plain").end("Forbidden");
   });
 
   // 2. Inbound messages
