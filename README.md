@@ -93,7 +93,9 @@ phone number so each contact keeps its own conversation context.
 | `MIA_BUSINESS`             | `החברה`            | Business name Mia represents (used in her prompt).             |
 | `PORT`                     | `3000`             | Port the server listens on.                                    |
 | `DATABASE_URL`             | _(none)_           | Postgres connection string. Set → persistent history; unset → in-memory. |
-| `PGSSL`                    | _(none)_           | `true` for managed Postgres that requires SSL.                 |
+| `PGSSL`                    | _(none)_           | `true` for managed Postgres that requires SSL. The server certificate is always verified. |
+| `DATABASE_CA_CERT`         | _(none)_           | PEM of the database CA to trust, for managed Postgres with a private CA. |
+| `PGSSLROOTCERT`            | _(none)_           | Path to a PEM file with the database CA (alternative to `DATABASE_CA_CERT`). |
 | `WHATSAPP_VERIFY_TOKEN`    | _(none)_           | Matches the verify token in Meta's webhook config.             |
 | `WHATSAPP_TOKEN`           | _(none)_           | Graph API access token for sending messages.                   |
 | `WHATSAPP_PHONE_NUMBER_ID` | _(none)_           | The sending phone number's ID.                                 |
