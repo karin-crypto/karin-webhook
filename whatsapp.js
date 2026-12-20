@@ -22,7 +22,8 @@
  */
 
 const crypto = require("crypto");
-const { generateReply } = require("./agent");
+const { generateReply, BudgetExceededError, MessageTooLongError } = require("./agent");
+const { socketClientKey } = require("./mia-budget");
 
 const {
   WHATSAPP_VERIFY_TOKEN,
@@ -115,9 +116,16 @@ function registerWhatsApp(app, store) {
       const text = msg.text?.body;
       if (!from || !text) return;
 
-      const reply = await generateReply(store, `wa_${from}`, text);
+      // A verified signature means Meta sent it, so the sender number is
+      // genuine; otherwise the sender field is caller-controlled.
+      const clientKey = WHATSAPP_APP_SECRET ? `wa:${from}` : socketClientKey(req);
+      const reply = await generateReply(store, `wa_${from}`, text, { clientKey });
       await sendWhatsAppText(from, reply);
     } catch (err) {
+      if (err instanceof BudgetExceededError || err instanceof MessageTooLongError) {
+        console.warn(`WhatsApp message not answered: ${err.message}`);
+        return;
+      }
       console.error("WhatsApp handler error:", err);
     }
   });
