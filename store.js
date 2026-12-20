@@ -12,22 +12,49 @@
  *   append(sessionId, messages)                     (messages: [{ role, content }])
  *   close()
  *   .kind                                           ("postgres" | "memory")
+ *
+ * Session ids come from anonymous clients, so every backend keeps at most
+ * MAX_RETAINED_SESSIONS sessions (least recently active ones are evicted
+ * whole), MAX_TURNS messages per session and MAX_MESSAGE_CHARS per message.
  */
 
 const MAX_TURNS = 20; // messages (user + assistant) kept per session
+const MAX_RETAINED_SESSIONS = 256;
+const MAX_SESSION_ID_CHARS = 128;
+const MAX_MESSAGE_CHARS = 4000;
+
+function checkSessionId(sessionId) {
+  if (typeof sessionId !== "string" || !sessionId || sessionId.length > MAX_SESSION_ID_CHARS) {
+    throw new TypeError("Invalid session id");
+  }
+}
+
+function normalizeMessages(messages) {
+  return messages.map((m) => ({
+    role: String(m.role),
+    content: String(m.content).slice(0, MAX_MESSAGE_CHARS),
+  }));
+}
 
 function createMemoryStore() {
+  // Insertion order is recency order: append re-inserts the session at the end.
   const map = new Map(); // sessionId -> [{ role, content }]
   return {
     kind: "memory",
     async getHistory(sessionId) {
+      checkSessionId(sessionId);
       const h = map.get(sessionId);
       return h ? h.slice() : [];
     },
     async append(sessionId, messages) {
-      const next = (map.get(sessionId) || []).concat(messages);
+      checkSessionId(sessionId);
+      const next = (map.get(sessionId) || []).concat(normalizeMessages(messages));
       if (next.length > MAX_TURNS) next.splice(0, next.length - MAX_TURNS);
+      map.delete(sessionId);
       map.set(sessionId, next);
+      while (map.size > MAX_RETAINED_SESSIONS) {
+        map.delete(map.keys().next().value);
+      }
     },
     async close() {},
   };
@@ -65,6 +92,7 @@ function createPostgresStore(databaseUrl) {
   return {
     kind: "postgres",
     async getHistory(sessionId) {
+      checkSessionId(sessionId);
       await ready;
       const { rows } = await pool.query(
         `SELECT role, content FROM mia_messages
@@ -76,13 +104,38 @@ function createPostgresStore(databaseUrl) {
       return rows.reverse(); // chronological
     },
     async append(sessionId, messages) {
+      checkSessionId(sessionId);
       await ready;
-      for (const m of messages) {
+      for (const m of normalizeMessages(messages)) {
         await pool.query(
           `INSERT INTO mia_messages (session_id, role, content) VALUES ($1, $2, $3)`,
           [sessionId, m.role, m.content]
         );
       }
+      // Trimming runs after every insert and only ever deletes, so concurrent
+      // appends (from this process or other instances) cannot leave the table
+      // above the ceilings once they have finished.
+      await pool.query(
+        `DELETE FROM mia_messages
+         WHERE session_id = $1
+           AND id NOT IN (
+             SELECT id FROM mia_messages
+             WHERE session_id = $1
+             ORDER BY id DESC
+             LIMIT $2
+           )`,
+        [sessionId, MAX_TURNS]
+      );
+      await pool.query(
+        `DELETE FROM mia_messages
+         WHERE session_id NOT IN (
+           SELECT session_id FROM mia_messages
+           GROUP BY session_id
+           ORDER BY MAX(id) DESC
+           LIMIT $1
+         )`,
+        [MAX_RETAINED_SESSIONS]
+      );
     },
     async close() {
       await pool.end();
@@ -102,4 +155,10 @@ function createStore() {
   return createMemoryStore();
 }
 
-module.exports = { createStore, MAX_TURNS };
+module.exports = {
+  createStore,
+  MAX_TURNS,
+  MAX_RETAINED_SESSIONS,
+  MAX_SESSION_ID_CHARS,
+  MAX_MESSAGE_CHARS,
+};

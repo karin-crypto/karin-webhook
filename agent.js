@@ -3,9 +3,9 @@
 /**
  * Mia's reply engine — shared by every channel (generic webhook, WhatsApp, …).
  *
- * generateReply(store, sessionId, message) appends the user turn, builds a
- * reply (Claude when ANTHROPIC_API_KEY is set, else a rule-based Hebrew
- * fallback), persists the assistant turn, and returns the reply text.
+ * generateReply(store, sessionId, message) builds a reply (Claude when
+ * ANTHROPIC_API_KEY is set, else a rule-based Hebrew fallback) from the stored
+ * history plus the user turn, persists both turns, and returns the reply text.
  */
 
 const Anthropic = require("@anthropic-ai/sdk");
@@ -82,8 +82,10 @@ function fallbackReply(message) {
 }
 
 async function generateReply(store, sessionId, message) {
-  await store.append(sessionId, [{ role: "user", content: message }]);
-  const history = await store.getHistory(sessionId);
+  const userTurn = { role: "user", content: message };
+  // Both turns are stored together at the end, so a session evicted while the
+  // reply is generated is not recreated holding only the assistant turn.
+  const history = (await store.getHistory(sessionId)).concat(userTurn);
 
   let reply;
   if (client) {
@@ -97,7 +99,7 @@ async function generateReply(store, sessionId, message) {
     reply = fallbackReply(message);
   }
 
-  await store.append(sessionId, [{ role: "assistant", content: reply }]);
+  await store.append(sessionId, [userTurn, { role: "assistant", content: reply }]);
   return reply;
 }
 
