@@ -30,18 +30,22 @@ npm start
 Request body:
 
 ```json
-{ "message": "מתי תגיע ההזמנה שלי?", "sessionId": "optional-id" }
+{ "message": "מתי תגיע ההזמנה שלי?", "sessionId": "<id from the previous response>" }
 ```
 
 Response:
 
 ```json
-{ "reply": "כדי לבדוק סטטוס הזמנה אצטרך את מספר ההזמנה שלך...", "sessionId": "sess_..." }
+{ "reply": "כדי לבדוק סטטוס הזמנה אצטרך את מספר ההזמנה שלך...", "sessionId": "..." }
 ```
 
 - `message` (required) – the customer's message.
-- `sessionId` (optional) – pass it back on each turn to preserve conversation
-  context. If omitted, the server generates one and returns it.
+- `sessionId` (optional) – the id returned by a previous response; pass it back
+  on each turn to preserve conversation context. Session ids are issued by the
+  server: an omitted, unknown, or client-invented id starts a new conversation
+  and a new id is returned, so always keep the `sessionId` from the latest
+  response. Web sessions are stored separately from WhatsApp conversations and
+  can never address them.
 
 Example:
 
@@ -113,10 +117,12 @@ process recycles.
 
 ## חיבור לערוצים נוספים (Other channels)
 
-The `/webhook` endpoint is channel-agnostic — `{ message, sessionId }` in,
-`{ reply }` out. To add Telegram or another channel, translate inbound messages
-into that shape, call `generateReply(store, sessionId, message)` from `agent.js`,
-and send the reply back — exactly as `whatsapp.js` does.
+To add Telegram or another channel, translate inbound messages, give the channel
+its own namespace with `scopedStore(store, "<channel>:")` from `store.js`, call
+`generateReply(channelStore, sessionId, message)` from `agent.js`, and send the
+reply back — exactly as `whatsapp.js` does. Only key a conversation by an id the
+channel has authenticated (for WhatsApp, the sender of a signature-checked
+webhook), never by an id a caller can choose.
 
 ## הערות (Notes)
 
