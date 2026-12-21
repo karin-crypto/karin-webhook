@@ -27,6 +27,7 @@ const trackModel = require("./track-model");
 const trackService = require("./track-service");
 const { createEditionFeed } = require("./edition-feed");
 const { createMarketAlerts } = require("./market-alert");
+const { createTrackCard } = require("./track-card");
 const trackExplain = require("./track-explain");
 const marketData = require("./connectors/market");
 const { createAgent } = require("./agent");
@@ -38,8 +39,9 @@ function tokenMatches(given, expected) {
   return crypto.timingSafeEqual(a, b);
 }
 
-function createOfekRouter({ ledger = createLedger(), token = process.env.OFEK_ADMIN_TOKEN, runResearch = research.runResearch, reportClient, fetchImpl, agentClient, editionFeed, marketAlerts } = {}) {
+function createOfekRouter({ ledger = createLedger(), token = process.env.OFEK_ADMIN_TOKEN, runResearch = research.runResearch, reportClient, fetchImpl, agentClient, editionFeed, marketAlerts, trackCard } = {}) {
   const router = express.Router();
+  const cards = trackCard || createTrackCard({ ...(fetchImpl ? { fetchImpl } : {}) });
   const alerts = marketAlerts || createMarketAlerts({ ledger, loadBaseline: trackService.loadBaseline, ...(fetchImpl ? { fetchImpl } : {}) });
   const feed = editionFeed || createEditionFeed({ ledger, loadBaseline: trackService.loadBaseline, loadFunds: trackService.loadFunds, ...(fetchImpl ? { fetchImpl } : {}) });
   const registry = createIndicatorRegistry(ledger);
@@ -415,6 +417,14 @@ function createOfekRouter({ ledger = createLedger(), token = process.env.OFEK_AD
     const r = trackService.searchFunds({ q: req.query.q, dataset: req.query.dataset, limit: req.query.limit });
     res.status(r.ok ? 200 : 500).json(r);
   });
+
+  // Meeting card for one track: official figures, peers, consistency, internal estimate since the last official month.
+  router.post("/track-model/card", wrap(async (req, res) => {
+    const b = req.body || {};
+    if (!Number.isInteger(Number(b.fundId))) throw new trackModel.TrackModelError("fundId: מספר המסלול ברשות שוק ההון");
+    if (b.dataset != null && !Object.prototype.hasOwnProperty.call(RESOURCES, b.dataset)) throw new trackModel.TrackModelError(`dataset: ${Object.keys(RESOURCES).join(" | ")}`);
+    res.json({ ok: true, card: await cards.build({ dataset: b.dataset || null, fundId: Number(b.fundId), includeEstimate: b.includeEstimate !== false }) });
+  }));
 
   router.get("/track-model/scenarios", (_req, res) => {
     res.json({ ok: true, factors: trackModel.FACTORS, scenarios: trackModel.SCENARIOS, note: "גודל הזעזועים הוא הדגמה שנקבעה בשיקול דעת — לא תחזית ולא הסתברות." });
