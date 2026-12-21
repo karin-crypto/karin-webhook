@@ -26,6 +26,7 @@ const { buildDcf, buildComps } = require("./valuation");
 const trackModel = require("./track-model");
 const trackService = require("./track-service");
 const { createEditionFeed } = require("./edition-feed");
+const { createMarketAlerts } = require("./market-alert");
 const trackExplain = require("./track-explain");
 const marketData = require("./connectors/market");
 const { createAgent } = require("./agent");
@@ -37,8 +38,9 @@ function tokenMatches(given, expected) {
   return crypto.timingSafeEqual(a, b);
 }
 
-function createOfekRouter({ ledger = createLedger(), token = process.env.OFEK_ADMIN_TOKEN, runResearch = research.runResearch, reportClient, fetchImpl, agentClient, editionFeed } = {}) {
+function createOfekRouter({ ledger = createLedger(), token = process.env.OFEK_ADMIN_TOKEN, runResearch = research.runResearch, reportClient, fetchImpl, agentClient, editionFeed, marketAlerts } = {}) {
   const router = express.Router();
+  const alerts = marketAlerts || createMarketAlerts({ ledger, loadBaseline: trackService.loadBaseline, ...(fetchImpl ? { fetchImpl } : {}) });
   const feed = editionFeed || createEditionFeed({ ledger, loadBaseline: trackService.loadBaseline, loadFunds: trackService.loadFunds, ...(fetchImpl ? { fetchImpl } : {}) });
   const registry = createIndicatorRegistry(ledger);
   const agent = createAgent({ ledger, ...(agentClient === undefined ? {} : { client: agentClient }), ...(fetchImpl ? { fetchImpl } : {}) });
@@ -69,6 +71,17 @@ function createOfekRouter({ ledger = createLedger(), token = process.env.OFEK_AD
     ledger.persistent
       ? null
       : "אזהרה: אין מסד נתונים מחובר (DATABASE_URL) — הרשומה נשמרה בזיכרון בלבד ותימחק באתחול. אין לראות בה תיעוד קבוע.";
+
+  /* ---- daily market-move alerts (internal) ---- */
+  router.get("/market-alerts", wrap(async (_req, res) => {
+    res.json({ ok: true, alerts: await alerts.list() });
+  }));
+  router.post("/market-alerts/run", wrap(async (req, res) => {
+    const b = req.body || {};
+    if (!marketData.indexSourceEnabled()) throw new trackModel.TrackModelError("מקור המדדים האוטומטי אינו מופעל (OFEK_INDEX_SOURCE)");
+    if (b.asOf != null && !/^\d{4}-\d{2}-\d{2}$/.test(String(b.asOf))) throw new trackModel.TrackModelError("asOf: YYYY-MM-DD");
+    res.json({ ok: true, ...(await alerts.run({ asOf: b.asOf || null, record: b.record !== false })) });
+  }));
 
   /* ---- data for the public edition: preview, approve, what is live ---- */
   router.get("/edition-feed/preview", wrap(async (req, res) => {

@@ -8,6 +8,8 @@ const { generateReply, MIA_MODEL, claudeEnabled } = require('./agent');
 const { registerWhatsApp, whatsappConfigured }    = require('./whatsapp');
 const { createOfekRouter, createEditionFeedRouter } = require('./ofek/routes');
 const { createEditionFeed } = require('./ofek/edition-feed');
+const { createMarketAlerts } = require('./ofek/market-alert');
+const { indexSourceEnabled, israelDate } = require('./ofek/connectors/market');
 const ofekTrackService = require('./ofek/track-service');
 const { createLedger }     = require('./ofek/ledger');
 
@@ -390,7 +392,36 @@ const ofekLedger = createLedger();
 const ofekEditionFeed = createEditionFeed({ ledger: ofekLedger, loadBaseline: ofekTrackService.loadBaseline, loadFunds: ofekTrackService.loadFunds });
 // read-only feed for the public weekly edition (own token; approved data only)
 app.use('/api/ofek-feed', createEditionFeedRouter({ editionFeed: ofekEditionFeed }));
-app.use('/api/ofek', createOfekRouter({ ledger: ofekLedger, editionFeed: ofekEditionFeed }));
+// daily market-move alerts, recorded on the internal Ofek page (Phoenix general policy track shown as well)
+const ofekMarketAlerts = createMarketAlerts({
+  ledger: ofekLedger,
+  loadBaseline: ofekTrackService.loadBaseline,
+  extraTracks: () => {
+    try { return [{ label: 'הפניקס – מסלול השקעה כללי (פוליסות)', betas: ofekTrackService.resolveModel({ fundId: 50, dataset: 'insurance' }).model.betas }]; } catch { return []; }
+  },
+});
+app.use('/api/ofek', createOfekRouter({ ledger: ofekLedger, editionFeed: ofekEditionFeed, marketAlerts: ofekMarketAlerts }));
+
+// Every morning Monday to Saturday from 07:25 Israel time, once a day: check the last
+// trading day and record an alert when the move is large enough to show in clients' balances.
+let lastMarketCheck = null;
+async function dailyMarketCheck(now = new Date()) {
+  if (!process.env.OFEK_ADMIN_TOKEN || !indexSourceEnabled()) return;
+  const today = israelDate(now);
+  const parts = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Jerusalem', weekday: 'short', hour: '2-digit', minute: '2-digit', hour12: false }).formatToParts(now);
+  const get = (t) => (parts.find((p) => p.type === t) || {}).value;
+  const minutes = Number(get('hour')) * 60 + Number(get('minute'));
+  if (get('weekday') === 'Sun' || minutes < 7 * 60 + 25 || lastMarketCheck === today) return;
+  lastMarketCheck = today;
+  try {
+    const r = await ofekMarketAlerts.run({});
+    console.log(`ofek market check ${today}: ${r.alert ? (r.recorded ? 'alert recorded' : 'alert already recorded') : 'no alert'} (trading day ${r.tradeDate}, general ${r.generalEffect}%)`);
+  } catch (err) {
+    lastMarketCheck = null; // try again on the next tick
+    console.error('ofek market check failed:', err.message);
+  }
+}
+setInterval(() => { dailyMarketCheck().catch(() => {}); }, 15 * 60 * 1000);
 
 app.get('/health', (req, res) => res.json({
   status: 'ok',

@@ -152,6 +152,16 @@
 
   <section class="card">
     <div class="row" style="margin:0;justify-content:space-between">
+      <strong>עדכוני שוק יומיים</strong>
+      <span><button class="secondary" id="maLoad">רענן</button> <button class="secondary" id="maRun">בדיקה עכשיו</button></span>
+    </div>
+    <p class="muted" style="margin:6px 0 0">כל בוקר, שני עד שבת, אופק בודק את יום המסחר האחרון. כשההשפעה המשוערת על המסלול הכללי היא 0.3% ומעלה (או מדד זז ב-2%, או הדולר ב-1.5%), נרשם כאן עדכון — לפני שהמבוטחים רואים את השינוי בפוליסה. לשימוש פנימי.</p>
+    <p id="maStatus" class="muted" style="margin:8px 0 0"></p>
+    <div id="maList"></div>
+  </section>
+
+  <section class="card">
+    <div class="row" style="margin:0;justify-content:space-between">
       <strong>נתונים למהדורה הכלכלית</strong>
       <button class="secondary" id="edPreview">תצוגה מקדימה</button>
     </div>
@@ -445,6 +455,22 @@
       $("edStatus").className = "muted"; $("edStatus").textContent = "אושר ונרשם ביומן. המהדורה תציג את הנתונים האלה.";
       $("edApprove").hidden = true;
     } catch (e) { $("edStatus").className = "warn"; $("edStatus").textContent = e.message; }
+  });
+  // ---- daily market-move alerts ----
+  const maRender = (list) => {
+    $("maList").innerHTML = list.length ? list.map((a) => `<div style="border-top:1px solid #e6e6e6;padding:10px 0"><strong>${esc(a.subject || "")}</strong><div class="muted" style="font-size:13px">נרשם ${esc(new Date(a.recordedAt).toLocaleString("he-IL"))}${a.kind === "streak" ? " · מצטבר ל-3 ימי מסחר" : ""}</div><div style="white-space:pre-line;margin-top:6px">${esc(a.text || "")}</div></div>`).join("") : '<p class="muted">עדיין לא נרשמו עדכונים.</p>';
+  };
+  $("maLoad").addEventListener("click", async () => {
+    $("maStatus").className = "muted"; $("maStatus").textContent = "טוען…";
+    try { const r = await api("/market-alerts"); maRender(r.alerts); $("maStatus").textContent = ""; } catch (e) { $("maStatus").className = "warn"; $("maStatus").textContent = e.message; }
+  });
+  $("maRun").addEventListener("click", async () => {
+    $("maStatus").className = "muted"; $("maStatus").textContent = "בודק את יום המסחר האחרון…";
+    try {
+      const r = await api("/market-alerts/run", { method: "POST", body: "{}" });
+      $("maStatus").textContent = r.alert ? (r.recorded ? "נרשם עדכון חדש." : "השינוי כבר נרשם קודם.") : r.text;
+      const l = await api("/market-alerts"); maRender(l.alerts);
+    } catch (e) { $("maStatus").className = "warn"; $("maStatus").textContent = e.message; }
   });
 })();
 </script>
