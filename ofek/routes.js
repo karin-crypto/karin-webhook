@@ -87,8 +87,8 @@ function createOfekRouter({ ledger = createLedger(), token = process.env.OFEK_AD
 
   /* ---- data for the public edition: preview, approve, what is live ---- */
   router.get("/edition-feed/preview", wrap(async (req, res) => {
-    const { bundle, hash } = await feed.build({ fresh: req.query.fresh === "1" });
-    res.json({ ok: true, hash, bundle, approved: await feed.latestApproved().then((a) => (a ? { approvedAt: a.approvedAt, bundleHash: a.bundleHash, same: a.bundleHash === hash } : null)) });
+    const { bundle, hash, blockers, approvable } = await feed.build({ fresh: req.query.fresh === "1" });
+    res.json({ ok: true, hash, approvable, blockers, bundle, approved: await feed.latestApproved().then((a) => (a ? { approvedAt: a.approvedAt, bundleHash: a.bundleHash, same: a.bundleHash === hash } : null)) });
   }));
   router.post("/edition-feed/approve", wrap(async (req, res) => {
     const b = req.body || {};
