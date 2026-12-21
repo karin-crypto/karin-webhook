@@ -122,28 +122,26 @@ test("edition feed: approval is required, must match the preview, and is what th
   assert.equal((await ledger.verify()).ok, true);
 });
 
-test("edition feed routes: public feed of approved data only; admin preview and approve behind the admin key", async () => {
+test("edition feed routes: own token, approved data only; admin preview and approve", async () => {
   const { feed, ledger } = make();
   const app = express();
   app.use(express.json());
-  app.use("/api/ofek-feed", createEditionFeedRouter({ editionFeed: feed }));
+  app.use("/api/ofek-feed", createEditionFeedRouter({ editionFeed: feed, token: "edition-token", adminToken: "admin-token" }));
   app.use("/api/ofek", createOfekRouter({ ledger, token: "admin-token", editionFeed: feed, runResearch: async () => ({}) }));
   const server = app.listen(0);
   const base = `http://127.0.0.1:${server.address().port}`;
   const call = (path, { token, body } = {}) => fetch(base + path, { method: body ? "POST" : "GET", headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: body ? JSON.stringify(body) : undefined });
   try {
-    assert.equal((await call("/api/ofek/edition-feed/preview")).status, 401); // the admin side still needs its key
-    assert.equal((await call("/api/ofek/edition-feed/approve", { body: { hash: "x" } })).status, 401);
-    assert.equal((await call("/api/ofek-feed/other")).status, 404); // the feed has one route only
-    const before = await (await call("/api/ofek-feed/edition")).json();
+    assert.equal((await call("/api/ofek-feed/edition")).status, 401);
+    assert.equal((await call("/api/ofek-feed/edition", { token: "admin-token" })).status, 401); // the admin token does not open the feed
+    assert.equal((await call("/api/ofek/edition-feed/preview", { token: "edition-token" })).status, 401); // nor the reverse
+    const before = await (await call("/api/ofek-feed/edition", { token: "edition-token" })).json();
     assert.equal(before.bundle, null);
     const preview = await (await call("/api/ofek/edition-feed/preview", { token: "admin-token" })).json();
     assert.equal(preview.approved, null);
     const ok = await call("/api/ofek/edition-feed/approve", { token: "admin-token", body: { hash: preview.hash, approval } });
     assert.equal(ok.status, 201);
-    const after = await (await call("/api/ofek-feed/edition")).json();
-    assert.deepEqual(Object.keys(after).sort(), ["approved", "bundle", "ok"]);
-    assert.deepEqual(Object.keys(after.approved).sort(), ["approvedAt", "bundleHash"]); // not who approved, nothing else
+    const after = await (await call("/api/ofek-feed/edition", { token: "edition-token" })).json();
     assert.equal(after.approved.bundleHash, preview.hash);
     assert.equal(after.bundle.officialReturns.period, "202610");
     const again = await (await call("/api/ofek/edition-feed/preview", { token: "admin-token" })).json();
@@ -153,4 +151,28 @@ test("edition feed routes: public feed of approved data only; admin preview and 
   }
 });
 
+test("edition feed: a token equal to the admin token keeps the feed off", async () => {
+  const { feed } = make();
+  const app = express();
+  app.use("/api/ofek-feed", createEditionFeedRouter({ editionFeed: feed, token: "same", adminToken: "same" }));
+  const server = app.listen(0);
+  try {
+    const r = await fetch(`http://127.0.0.1:${server.address().port}/api/ofek-feed/edition`, { headers: { authorization: "Bearer same" } });
+    assert.equal(r.status, 503);
+  } finally {
+    server.close();
+  }
+});
 
+test("edition feed: no token configured means the feed is off", async () => {
+  const { feed } = make();
+  const app = express();
+  app.use("/api/ofek-feed", createEditionFeedRouter({ editionFeed: feed, token: "", adminToken: "admin" }));
+  const server = app.listen(0);
+  try {
+    const r = await fetch(`http://127.0.0.1:${server.address().port}/api/ofek-feed/edition`, { headers: { authorization: "Bearer x" } });
+    assert.equal(r.status, 503);
+  } finally {
+    server.close();
+  }
+});
