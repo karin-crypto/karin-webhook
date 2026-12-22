@@ -172,7 +172,15 @@ function talkingPoints(card) {
   const c = card.consistency;
   if (c && c.years.length) pts.push(`עקביות: בחצי העליון של המסלולים הדומים ב-${c.topHalf} מתוך ${c.years.length} השנים האחרונות.`);
   if (c && c.maxDrawdown && c.maxDrawdown.depth < 0) pts.push(`הירידה החדה ביותר בחמש השנים: ${pct(c.maxDrawdown.depth)} (משיא ב${monthHe(c.maxDrawdown.from || c.maxDrawdown.to)} עד ${monthHe(c.maxDrawdown.to)}).`);
-  if (o.equity != null || o.foreign != null) pts.push(`איפה הכסף: ${o.equity != null ? `כ-${Math.round(o.equity)}% במניות` : ""}${o.equity != null && o.foreign != null ? ", " : ""}${o.foreign != null ? `כ-${Math.round(o.foreign)}% בחו"ל` : ""}${o.fx != null ? `, כ-${Math.round(o.fx)}% חשיפה למטבע חוץ` : ""}${o.liquid != null ? `; ${Math.round(o.liquid)}% מהנכסים סחירים ונזילים` : ""}.`);
+  if (o.equity != null || o.foreign != null) pts.push(`איפה הכסף: ${o.equity != null ? `כ-${Math.round(o.equity)}% במניות` : ""}${o.equity != null && o.foreign != null ? ", " : ""}${o.foreign != null ? `כ-${Math.round(o.foreign)}% בחו"ל` : ""}${o.fx != null ? `, כ-${Math.round(o.fx)}% חשיפה למטבע חוץ` : ""}.`);
+  const h = card.holdings;
+  if (h && h.now && h.threeYearsAgo) {
+    const ch = [];
+    const d = (k, label) => { const a = h.threeYearsAgo[k], b = h.now[k]; if (a != null && b != null && Math.abs(b - a) >= 3) ch.push(`${label} ${b > a ? "עלה" : "ירד"} מ-${Math.round(a)}% ל-${Math.round(b)}%`); };
+    d("equity", "החלק במניות"); d("foreign", 'החלק בחו"ל'); d("illiquid", "החלק הלא סחיר");
+    if (ch.length) pts.push(`מה השתנה בשלוש שנים: ${ch.join("; ")}.`);
+  }
+  if (h && h.now && h.now.illiquid != null && h.illiquidMedian != null) pts.push(`נכסים לא סחירים (הלוואות, נדל"ן, השקעות פרטיות — שוויים מוערך ולא נקבע בבורסה): ${Math.round(h.now.illiquid)}% מהמסלול, מול ${Math.round(h.illiquidMedian)}% בחציון המסלולים הדומים.`);
   if (o.fee != null) pts.push(`דמי ניהול ממוצעים בפועל במסלול: ${o.fee.toFixed(2)}% מהצבירה (מה שהלקוח משלם תלוי בהסכם שלו).`);
   return pts;
 }
@@ -261,6 +269,25 @@ function createTrackCard({ fetchImpl, now = () => new Date(), loadFunds = trackS
       maxDrawdown: fiveYearRows.length ? maxDrawdown(fiveYearRows) : null,
     };
 
+    // what the track holds, now and 1 and 3 years ago; illiquid share against peers
+    const mix = (rec) => {
+      const x = pickOfficial(rec);
+      return { period: x.period, liquid: x.liquid == null ? null : round(x.liquid, 1), illiquid: x.liquid == null ? null : round(100 - x.liquid, 1), equity: asPct(x.equity, x.assets), foreign: asPct(x.foreign, x.assets), fx: asPct(x.fx, x.assets) };
+    };
+    const back = (months) => {
+      const y = Number(o.period.slice(0, 4)), m = Number(o.period.slice(4)) - months;
+      const d = new Date(Date.UTC(y, m - 1, 1));
+      const want = `${d.getUTCFullYear()}${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
+      const row = own.find((r) => r.period === want);
+      return row ? mix(row.rec) : null;
+    };
+    const illiquidVals = atMonth.map((x) => (x.liquid == null ? null : 100 - x.liquid));
+    const holdings = {
+      now: mix(last.rec), yearAgo: back(12), threeYearsAgo: back(36),
+      illiquidRank: o.liquid == null ? null : rankOf(100 - o.liquid, illiquidVals, true), // 1 = the largest illiquid share
+      illiquidMedian: round(median(illiquidVals), 1),
+    };
+
     // since the last official month (internal estimate)
     let since = null, sinceError = null;
     let model = null;
@@ -277,11 +304,12 @@ function createTrackCard({ fetchImpl, now = () => new Date(), loadFunds = trackS
       official: { ...o, periodLabel: monthHe(o.period) },
       peers: { count: atMonth.length, basis: `${fund.product}${fund.catLabel ? ` · ${fund.catLabel}` : ""}`, ranks, median: med, table },
       consistency,
+      holdings,
       model: model ? { betas: model.betas, r2: model.r2, mae: model.accuracy ? model.accuracy.mae : null, basisNote: model.basisNote } : null,
       sinceOfficial: since,
       sinceOfficialError: sinceError,
       sources: [
-        "תשואות, סיכון, נזילות, חשיפות ודמי ניהול: רשות שוק ההון, ביטוח וחיסכון — גמל-נט / פנסיה-נט / ביטוח-נט (data.gov.il, מידע פתוח).",
+        "תשואות, סיכון, נזילות, הרכב, חשיפות ודמי ניהול: רשות שוק ההון, ביטוח וחיסכון — גמל-נט / פנסיה-נט / ביטוח-נט (data.gov.il, מידע פתוח).",
         "עקביות וירידה מהשיא: חישוב של אופק מהתשואות החודשיות הרשמיות.",
         "הערכה מאז הפרסום הרשמי: מודל אופק ושערי מדדים מגלובס — לשימוש פנימי בלבד, לא להצגה או למסירה ללקוח.",
       ],

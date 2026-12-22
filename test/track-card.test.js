@@ -78,6 +78,11 @@ test("createTrackCard: official figures, peer ranks, consistency, talking points
   assert.equal(c.consistency.topHalf, 4);
   assert.ok(c.consistency.maxDrawdown.depth < -11);
   assert.equal(c.sinceOfficial, null);
+  assert.equal(c.holdings.now.illiquid, 20);
+  assert.equal(c.holdings.threeYearsAgo.period, "202311");
+  assert.equal(c.holdings.yearAgo.period, "202511");
+  assert.deepEqual(c.holdings.illiquidRank, { rank: 1, of: 3 });
+  assert.ok(c.talkingPoints.some((p) => /לא סחירים/.test(p)));
   assert.ok(c.talkingPoints.some((p) => /מקום 1/.test(p)));
   assert.ok(!c.talkingPoints.join(" ").match(/מומלץ|כדאי/));
   const before = calls();
