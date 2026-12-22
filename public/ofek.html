@@ -44,8 +44,32 @@
   @media (max-width: 640px) { .swipe { display:block; } }
   .hashbox { direction:ltr; text-align:left; font-family:ui-monospace,Menlo,Consolas,monospace; font-size:.95rem; line-height:1.5; background:rgba(127,127,127,.12); border-radius:8px; padding:8px 10px; margin:4px 0 8px; overflow-wrap:anywhere; user-select:all; }
   .tbl td.num { direction:ltr; text-align:left; font-variant-numeric: tabular-nums; white-space:nowrap; }
+  #mcout .tbl td.num { text-align:right; }
   .copybox { white-space:pre-wrap; border:1px dashed var(--line); border-radius:8px; padding:12px; margin-top:8px; background: color-mix(in srgb, var(--accent) 6%, transparent); }
   .neg { color: var(--bad); } .posv { color: var(--accent); }
+  .kpis { display:grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap:8px; margin-top:10px; }
+  @media (max-width: 640px) { .kpis { grid-template-columns: repeat(2, minmax(0,1fr)); } }
+  .kpi { border:1px solid var(--line); border-radius:10px; padding:8px 10px; }
+  .kpi .v { font-size:1.35rem; font-weight:700; direction:ltr; text-align:right; font-variant-numeric: tabular-nums; }
+  .kpi .l { color: var(--muted); font-size:.82rem; }
+  .kpi .r { font-size:.8rem; }
+  .points { margin:8px 0 0; padding-inline-start:18px; } .points li { margin:4px 0; }
+  .internal { border:1px dashed var(--warn); border-radius:10px; padding:10px 12px; margin-top:12px; }
+  tr.self td { font-weight:700; background: color-mix(in srgb, var(--accent) 10%, transparent); }
+  .printhead { display:none; }
+  @media print {
+    body { background:#fff; color:#14254A; font-family: Heebo, Arial, sans-serif; }
+    main { max-width:none; padding:0; }
+    main > *:not(#mc), .noprint, .internal, #mc .row, #mchits, h1, .sub { display:none !important; }
+    #mc { border:0; padding:0; }
+    .printhead { display:flex; justify-content:space-between; align-items:flex-end; border-bottom:3px solid #B0892E; padding-bottom:6px; margin-bottom:10px; }
+    .ph-name { font-weight:700; color:#14254A; } .ph-title { color:#B0892E; font-weight:700; }
+    .kpi, .tbl td, .tbl th { border-color:#d9d3c3; }
+    .posv { color:#14254A; } .neg { color:#9b2c2c; }
+    .printfoot { display:block !important; }
+    table, .kpis, .points { break-inside: avoid; } h3 { break-after: avoid; }
+  }
+  .printfoot { display:none; border-top:1px solid #B0892E; margin-top:14px; padding-top:6px; font-size:.8rem; color:#14254A; }
 </style>
 </head>
 <body>
@@ -53,10 +77,28 @@
   <h1>אופק — סוכן מחקר השקעות</h1>
   <p class="sub">כלי פנימי לצוות. הסוכן אוסף, מאמת, מריץ מודלים וכותב דוח. תחזיות מוגשות כהצעות ונרשמות רק באישור קארין. הטוקן נדרש גם לחלק המסלולים שבהמשך העמוד.</p>
 
-  <section class="card">
-    <label for="token">טוקן גישה</label>
+  <section class="card noprint">
+    <label for="token" style="margin-top:0">טוקן גישה</label>
     <input id="token" type="password" autocomplete="off" placeholder="OFEK_ADMIN_TOKEN">
-    <label for="task">משימה</label>
+  </section>
+
+  <section class="card" id="mc">
+    <div class="printhead"><div class="ph-name">קארין קרן · תכנון פיננסי ופנסיוני</div><div class="ph-title">סקירת מסלול</div></div>
+    <div class="noprint">
+      <strong style="font-size:1.15rem">כרטיס מסלול לפגישה</strong>
+      <p class="muted" style="margin:4px 0 0">כל מסלול בגמל, השתלמות, פנסיה ופוליסות, בכל החברות (1,262 מסלולים): תשואות רשמיות, סיכון, מקום מול מסלולים דומים, עקביות לאורך שנים, איפה הכסף מושקע — וכמה המסלול זז מאז הפרסום הרשמי ולמה.</p>
+      <div class="row">
+        <input id="mcq" type="text" placeholder="לדוגמה: הפניקס פוליסה כללי, אלטשולר השתלמות מניות, מגדל מקפת" style="flex:1;min-width:200px">
+        <button id="mcsearch">חפש</button>
+        <span id="mcstatus" class="status"></span>
+      </div>
+      <div id="mchits"></div>
+    </div>
+    <div id="mcout" hidden></div>
+  </section>
+
+  <section class="card noprint">
+    <label for="task" style="margin-top:0">משימה לסוכן המחקר</label>
     <textarea id="task" placeholder="לדוגמה: נתח את סביבת הריבית בישראל ואת ההשלכה על מסלולי אג״ח בקרנות השתלמות לאופק של שנה"></textarea>
     <label for="file">קובץ מצורף (CSV / טקסט, אופציונלי)</label>
     <input id="file" type="file" accept=".csv,.txt,.json,.md">
@@ -498,6 +540,80 @@
       const l = await api("/market-alerts"); maRender(l.alerts);
     } catch (e) { $("maStatus").className = "warn"; $("maStatus").textContent = e.message; }
   });
+  // ---- meeting card ----
+  const fmtPct = (v, d = 1) => (v == null ? "—" : `${v > 0 ? "+" : v < 0 ? "−" : ""}${Math.abs(v).toFixed(d)}%`);
+  const cls = (v) => (v == null ? "" : v < 0 ? "neg" : "posv");
+  const rk = (r) => (r ? `מקום ${r.rank} מתוך ${r.of}` : "");
+  const mhe = (p) => `${["ינואר","פברואר","מרץ","אפריל","מאי","יוני","יולי","אוגוסט","ספטמבר","אוקטובר","נובמבר","דצמבר"][Number(p.slice(4)) - 1]} ${p.slice(0, 4)}`;
+  async function mcSearch() {
+    const q = $("mcq").value.trim();
+    if (!q) return;
+    $("mchits").textContent = "מחפש…";
+    try {
+      const r = await api("/track-model/funds?limit=12&q=" + encodeURIComponent(q));
+      $("mchits").hits = r.funds;
+      $("mchits").innerHTML = r.funds.length
+        ? r.funds.map((f, i) => `<button class="hit" data-i="${i}">${esc(f.name)} <span class="muted">· ${esc(f.datasetLabel)} · ${esc(f.product)} · ${(f.assetsMillions / 1000).toFixed(1)} מיליארד ₪</span></button>`).join("") + (r.total > r.funds.length ? `<p class="muted">נמצאו ${r.total} מסלולים — מוצגים 12 הגדולים. אפשר לדייק את החיפוש.</p>` : "")
+        : "לא נמצאו מסלולים";
+    } catch (e) { $("mchits").textContent = e.message; }
+  }
+  $("mcsearch").addEventListener("click", mcSearch);
+  $("mcq").addEventListener("keydown", (ev) => { if (ev.key === "Enter") mcSearch(); });
+  $("mchits").addEventListener("click", async (ev) => {
+    const b = ev.target.closest("button.hit");
+    if (!b) return;
+    const f = $("mchits").hits[Number(b.dataset.i)];
+    $("mcstatus").className = "status muted"; $("mcstatus").textContent = "בונה כרטיס… (עד חצי דקה)";
+    try {
+      const { card } = await api("/track-model/card", { method: "POST", body: JSON.stringify({ dataset: f.dataset, fundId: f.fundId }) });
+      mcRender(card);
+      $("mcstatus").textContent = "";
+    } catch (e) { $("mcstatus").className = "status warn"; $("mcstatus").textContent = e.message; }
+  });
+  function mcRender(c) {
+    const o = c.official, R = c.peers.ranks, M = c.peers.median;
+    const show = (x, dec, unit) => (unit === "%" ? fmtPct(x, dec) : x.toFixed(dec) + unit);
+    const kpi = (label, v, r, m, dec = 1, unit = "%") => `<div class="kpi"><div class="l">${esc(label)}</div><div class="v ${unit === "%" ? cls(v) : ""}">${v == null ? "—" : show(v, dec, unit)}</div><div class="r muted">${esc(rk(r))}${m != null ? ` · חציון ${show(m, dec, unit)}` : ""}</div></div>`;
+    const plain = (label, v, note) => `<div class="kpi"><div class="l">${esc(label)}</div><div class="v">${v == null ? "—" : esc(v)}</div><div class="r muted">${esc(note || "")}</div></div>`;
+    const yrs = c.consistency.years;
+    const top = c.peers.table.slice(0, 10);
+    if (!top.some((x) => x.self)) { const me = c.peers.table.find((x) => x.self); if (me) top.push(me); }
+    const pos = (x) => c.peers.table.indexOf(x) + 1;
+    const s = c.sinceOfficial;
+    $("mcout").innerHTML = `
+      <h2 style="margin:14px 0 2px">${esc(c.name)}</h2>
+      <div class="muted">${esc(c.company || "")} · ${esc(c.product)}${c.trackType ? " · " + esc(c.trackType) : ""} · נכסים ${o.assets == null ? "—" : (o.assets / 1000).toFixed(1) + " מיליארד ₪"} · נתונים רשמיים עד סוף ${esc(o.periodLabel)}</div>
+      <div class="kpis">
+        ${kpi("החודש האחרון (" + o.periodLabel + ")", o.monthly, null, null, 2)}
+        ${kpi("מתחילת השנה", o.ytd, R.ytd, M.ytd)}
+        ${kpi("3 שנים, מצטבר", o.y3, R.y3, M.y3)}
+        ${kpi("5 שנים, מצטבר", o.y5, R.y5, M.y5)}
+      </div>
+      <div class="kpis">
+        ${kpi("תנודתיות (סטיית תקן) — נמוך יותר = יציב יותר", o.sd, R.sd, M.sd, 2, "")}
+        ${kpi("תשואה ביחס לסיכון (שארפ)", o.sharpe, R.sharpe, M.sharpe, 2, "")}
+        ${kpi("דמי ניהול ממוצעים מהצבירה", o.fee, R.fee, M.fee, 2, "%‏")}
+        ${plain("נכסים סחירים ונזילים", o.liquid == null ? null : Math.round(o.liquid) + "%", "השאר: נכסים לא סחירים (הלוואות, נדל\"ן, השקעות פרטיות)")}
+      </div>
+      <h3 style="margin:16px 0 4px">נקודות לשיחה</h3>
+      <ul class="points">${c.talkingPoints.map((p) => `<li>${esc(p)}</li>`).join("")}</ul>
+      ${s && s.text ? `<div class="internal"><strong>מאז הפרסום הרשמי — לשימוש פנימי</strong> <span class="pill">לא מודפס</span><p style="margin:6px 0">${esc(s.text)}</p><table class="tbl"><tr><th>שוק</th><th>תנועה</th><th>השפעה משוערת על המסלול</th></tr>${s.contributions.map((x) => `<tr><td>${esc(x.label)}</td><td class="num ${cls(x.move)}">${fmtPct(x.move, 2)}</td><td class="num ${cls(x.effect)}">${fmtPct(x.effect, 2)}</td></tr>`).join("")}<tr><td><strong>סך הכול (הערכה)</strong></td><td></td><td class="num ${cls(s.effect)}"><strong>${fmtPct(s.effect, 2)}</strong></td></tr></table></div>` : c.sinceOfficialError ? `<p class="muted internal">הערכה מאז הפרסום הרשמי לא זמינה: ${esc(c.sinceOfficialError)}</p>` : ""}
+      <h3 style="margin:16px 0 4px">איפה הכסף מושקע</h3>
+      <div class="kpis">
+        ${plain("מניות", o.equity == null ? null : Math.round(o.equity) + "%")}
+        ${plain("חו\"ל", o.foreign == null ? null : Math.round(o.foreign) + "%")}
+        ${plain("חשיפה למטבע חוץ", o.fx == null ? null : Math.round(o.fx) + "%")}
+        ${plain("ירידה חדה ביותר ב-5 שנים", c.consistency.maxDrawdown && c.consistency.maxDrawdown.to ? fmtPct(c.consistency.maxDrawdown.depth) : null, c.consistency.maxDrawdown && c.consistency.maxDrawdown.to ? `${mhe(c.consistency.maxDrawdown.from || c.consistency.maxDrawdown.to)} עד ${mhe(c.consistency.maxDrawdown.to)}` : "")}
+      </div>
+      ${yrs.length ? `<h3 style="margin:16px 0 4px">עקביות — כל שנה מול מסלולים דומים</h3><table class="tbl"><tr><th>שנה</th><th>תשואה</th><th>חציון המסלולים הדומים</th><th>מקום</th></tr>${yrs.map((y) => `<tr><td>${y.year}</td><td class="num ${cls(y.ret)}">${fmtPct(y.ret)}</td><td class="num">${fmtPct(y.median)}</td><td>${y.rank} מתוך ${y.of}</td></tr>`).join("")}</table><p class="muted" style="margin:4px 0 0">בחצי העליון ב-${c.consistency.topHalf} מתוך ${yrs.length} שנים, ברבע העליון ב-${c.consistency.topQuarter}.</p>` : ""}
+      <h3 style="margin:16px 0 4px">מול מסלולים דומים (${esc(c.peers.basis)}) — לפי 5 שנים</h3>
+      <div style="overflow-x:auto"><table class="tbl"><tr><th>#</th><th>מסלול</th><th>מתחילת השנה</th><th>3 שנים</th><th>5 שנים</th><th>שארפ</th><th>דמי ניהול</th></tr>${top.map((x) => `<tr class="${x.self ? "self" : ""}"><td>${pos(x)}</td><td>${esc(x.name)}</td><td class="num">${fmtPct(x.ytd)}</td><td class="num">${fmtPct(x.y3)}</td><td class="num">${fmtPct(x.y5)}</td><td class="num">${x.sharpe == null ? "—" : x.sharpe.toFixed(2)}</td><td class="num">${x.fee == null ? "—" : x.fee.toFixed(2) + "%"}</td></tr>`).join("")}</table></div>
+      <p class="muted" style="margin:10px 0 0">${c.sources.filter((x, i) => i < 2).map(esc).join("<br>")}<br>${esc(c.disclaimer)}</p>
+      <div class="printfoot">קארין קרן · תכנון פיננסי ופנסיוני · רישיון L-00129084 · 054-524-5380 · karin@karinkeren.com</div>
+      <div class="noprint" style="margin-top:12px"><button id="mcprint" class="secondary">הדפסה / שמירה כ-PDF (בלי ההערכה הפנימית)</button></div>`;
+    $("mcout").hidden = false;
+    $("mcprint").addEventListener("click", () => window.print());
+  }
 })();
 </script>
 </body>
