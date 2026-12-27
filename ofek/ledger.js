@@ -67,8 +67,8 @@ function memoryBackend() {
 
 function postgresBackend(databaseUrl) {
   const { Pool } = require("pg");
-  const useSsl = /sslmode=require/.test(databaseUrl) || process.env.PGSSL === "true";
-  const pool = new Pool({ connectionString: databaseUrl, ssl: useSsl ? { rejectUnauthorized: false } : undefined });
+  const { pgSslOptions } = require("../pg-ssl");
+  const pool = new Pool({ connectionString: databaseUrl, ssl: pgSslOptions(databaseUrl) });
 
   const ready = (async () => {
     await pool.query(`
