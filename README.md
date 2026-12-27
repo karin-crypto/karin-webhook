@@ -30,18 +30,22 @@ npm start
 Request body:
 
 ```json
-{ "message": "מתי תגיע ההזמנה שלי?", "sessionId": "optional-id" }
+{ "message": "מתי תגיע ההזמנה שלי?", "sessionId": "<id from the previous response>" }
 ```
 
 Response:
 
 ```json
-{ "reply": "כדי לבדוק סטטוס הזמנה אצטרך את מספר ההזמנה שלך...", "sessionId": "sess_..." }
+{ "reply": "כדי לבדוק סטטוס הזמנה אצטרך את מספר ההזמנה שלך...", "sessionId": "..." }
 ```
 
 - `message` (required) – the customer's message.
-- `sessionId` (optional) – pass it back on each turn to preserve conversation
-  context. If omitted, the server generates one and returns it.
+- `sessionId` (optional) – the id returned by a previous response; pass it back
+  on each turn to preserve conversation context. Session ids are issued by the
+  server: an omitted, unknown, or client-invented id starts a new conversation
+  and a new id is returned, so always keep the `sessionId` from the latest
+  response. Web sessions are stored separately from WhatsApp conversations and
+  can never address them.
 
 Example:
 
@@ -71,7 +75,9 @@ Mia speaks WhatsApp via Meta's Cloud API.
    - `WHATSAPP_VERIFY_TOKEN` — any string you choose
    - `WHATSAPP_TOKEN` — Graph API access token
    - `WHATSAPP_PHONE_NUMBER_ID` — the sending number's ID
-   - `WHATSAPP_APP_SECRET` *(optional)* — enables request signature verification
+   - `WHATSAPP_APP_SECRET` — the Meta app secret (App settings → Basic); every
+     inbound POST must carry a matching `X-Hub-Signature-256`. Without it the
+     webhook rejects all inbound messages.
 3. Under **WhatsApp → Configuration**, set the webhook:
    - **Callback URL:** `https://<your-host>/webhook/whatsapp`
    - **Verify token:** same value as `WHATSAPP_VERIFY_TOKEN`
@@ -91,18 +97,24 @@ phone number so each contact keeps its own conversation context.
 | `ANTHROPIC_API_KEY`        | _(none)_           | Enables Claude-powered replies.                                |
 | `MIA_MODEL`                | `claude-opus-4-8`  | Model that powers Mia (`claude-haiku-4-5` is cheaper/faster).  |
 | `MIA_BUSINESS`             | `החברה`            | Business name Mia represents (used in her prompt).             |
+| `MIA_LIMIT_PER_CLIENT_PER_MINUTE` | `3`         | Claude calls per client (socket address, or verified WhatsApp sender) per 60 s. Over the limit `/webhook` returns 429. |
+| `MIA_LIMIT_GLOBAL_PER_MINUTE` | `5`             | Claude calls per process per 60 s, across all clients.         |
+| `MIA_LIMIT_GLOBAL_PER_DAY` | `5`                | Claude calls per process per UTC day — the daily spend cap. Raise it to your expected traffic. |
+| `MIA_MAX_MESSAGE_CHARS`    | `4096`             | Longest accepted chat message (`/webhook` returns 413 beyond it). |
 | `PORT`                     | `3000`             | Port the server listens on.                                    |
 | `DATABASE_URL`             | _(none)_           | Postgres connection string. Set → persistent history; unset → in-memory. |
 | `PGSSL`                    | _(none)_           | `true` for managed Postgres that requires SSL.                 |
 | `WHATSAPP_VERIFY_TOKEN`    | _(none)_           | Matches the verify token in Meta's webhook config.             |
 | `WHATSAPP_TOKEN`           | _(none)_           | Graph API access token for sending messages.                   |
 | `WHATSAPP_PHONE_NUMBER_ID` | _(none)_           | The sending phone number's ID.                                 |
-| `WHATSAPP_APP_SECRET`      | _(none)_           | Optional — enables `X-Hub-Signature-256` verification.         |
+| `WHATSAPP_APP_SECRET`      | _(none)_           | Required — verifies `X-Hub-Signature-256`; unset rejects all inbound posts. |
 | `WHATSAPP_API_VERSION`     | `v21.0`            | Graph API version.                                             |
+| `TRUST_PROXY_HOPS`         | _(none)_           | Number of reverse proxies in front of the app (`1` on Railway). Unset → the socket address is the client for `/webhook`'s new-session limit. |
 
 ## אחסון שיחות (Conversation storage)
 
-Conversation history (last 20 messages per session) is stored in:
+Conversation history (last 20 messages per session, at most 256 sessions — the
+least recently active session is dropped first) is stored in:
 
 - **Postgres** when `DATABASE_URL` is set — survives restarts and scales across
   instances. The `mia_messages` table is created automatically on startup.
@@ -111,12 +123,20 @@ Conversation history (last 20 messages per session) is stored in:
 For a hosted WhatsApp bot, set `DATABASE_URL` so context isn't lost when the
 process recycles.
 
+`POST /webhook` lets one client address (one IPv6 /64) start at most 32 new
+sessions per 10 minutes; further new sessions get HTTP 429, while messages on
+sessions it already started are still answered.
+
 ## חיבור לערוצים נוספים (Other channels)
 
-The `/webhook` endpoint is channel-agnostic — `{ message, sessionId }` in,
-`{ reply }` out. To add Telegram or another channel, translate inbound messages
-into that shape, call `generateReply(store, sessionId, message)` from `agent.js`,
-and send the reply back — exactly as `whatsapp.js` does.
+To add Telegram or another channel, translate inbound messages, give the channel
+its own namespace with `scopedStore(store, "<channel>:")` from `store.js`, call
+`generateReply(channelStore, sessionId, message, { clientKey })` from `agent.js`,
+and send the reply back — exactly as `whatsapp.js` does. Only key a conversation
+by an id the channel has authenticated (for WhatsApp, the sender of a
+signature-checked webhook), never by an id a caller can choose. `clientKey` must
+also be something the caller cannot choose freely (a socket address or a
+signature-verified sender), since it is the key of the per-client spend limit.
 
 ## הערות (Notes)
 
