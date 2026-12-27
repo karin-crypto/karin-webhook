@@ -12,17 +12,22 @@
  *   - Verify token: must match WHATSAPP_VERIFY_TOKEN
  *   - Subscribe to the "messages" webhook field
  *
- * Required env to actually send replies:
- *   WHATSAPP_VERIFY_TOKEN      any string you choose (used in the handshake)
+ * Required env to receive messages and send replies:
+ *   WHATSAPP_VERIFY_TOKEN      a non-empty secret you choose (used in the handshake;
+ *                              the handshake is refused while it is unset or blank)
  *   WHATSAPP_TOKEN             access token for the Graph API
  *   WHATSAPP_PHONE_NUMBER_ID   the sending phone number's ID
+ *   WHATSAPP_APP_SECRET        Meta app secret; every inbound POST must carry a
+ *                              matching X-Hub-Signature-256. If unset, all
+ *                              inbound posts are rejected.
  * Optional:
- *   WHATSAPP_APP_SECRET        enables X-Hub-Signature-256 verification
  *   WHATSAPP_API_VERSION       Graph API version (default v21.0)
  */
 
 const crypto = require("crypto");
-const { generateReply } = require("./agent");
+const { generateReply, BudgetExceededError, MessageTooLongError } = require("./agent");
+const { socketClientKey } = require("./mia-budget");
+const { scopedStore } = require("./store");
 
 const {
   WHATSAPP_VERIFY_TOKEN,
@@ -32,9 +37,23 @@ const {
   WHATSAPP_API_VERSION = "v21.0",
 } = process.env;
 
+// A blank verify token would let anyone complete the handshake, so it counts as unset.
+const verifyTokenSet =
+  typeof WHATSAPP_VERIFY_TOKEN === "string" && WHATSAPP_VERIFY_TOKEN.trim() !== "";
+
 const whatsappConfigured = Boolean(
-  WHATSAPP_VERIFY_TOKEN && WHATSAPP_TOKEN && WHATSAPP_PHONE_NUMBER_ID
+  verifyTokenSet &&
+    WHATSAPP_TOKEN &&
+    WHATSAPP_PHONE_NUMBER_ID &&
+    WHATSAPP_APP_SECRET
 );
+
+function verifyTokenMatches(presented) {
+  if (!verifyTokenSet || typeof presented !== "string") return false;
+  const a = crypto.createHash("sha256").update(presented).digest();
+  const b = crypto.createHash("sha256").update(WHATSAPP_VERIFY_TOKEN).digest();
+  return crypto.timingSafeEqual(a, b);
+}
 
 // Dedupe message IDs — Meta retries deliveries and may resend the same message.
 const seenMessages = new Set();
@@ -48,10 +67,12 @@ function alreadyProcessed(id) {
   return false;
 }
 
+// Without an app secret no inbound post can be authenticated, so the webhook
+// stays closed rather than open.
 function verifySignature(req) {
-  if (!WHATSAPP_APP_SECRET) return true; // verification not configured -> allow
+  if (!WHATSAPP_APP_SECRET) return false;
   const sig = req.get("x-hub-signature-256");
-  if (!sig || !req.rawBody) return false;
+  if (!sig || !Buffer.isBuffer(req.rawBody)) return false;
   const expected =
     "sha256=" +
     crypto.createHmac("sha256", WHATSAPP_APP_SECRET).update(req.rawBody).digest("hex");
@@ -89,24 +110,47 @@ async function sendWhatsAppText(to, text) {
 }
 
 function registerWhatsApp(app, store) {
+  // Only this signature-checked route can address WhatsApp threads.
+  const threads = scopedStore(store, "whatsapp:");
+
   // 1. Verification handshake
   app.get("/webhook/whatsapp", (req, res) => {
     const mode = req.query["hub.mode"];
     const token = req.query["hub.verify_token"];
     const challenge = req.query["hub.challenge"];
-    if (mode === "subscribe" && token === WHATSAPP_VERIFY_TOKEN) {
-      return res.status(200).send(challenge);
+    if (
+      mode === "subscribe" &&
+      typeof challenge === "string" &&
+      verifyTokenMatches(token)
+    ) {
+      // The challenge is attacker-controllable text on the site's origin: never let it render.
+      res.set({
+        "Content-Type": "text/plain; charset=utf-8",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+        "Cache-Control": "no-store",
+      });
+      return res.status(200).end(challenge);
     }
-    return res.sendStatus(403);
+    res.set("X-Content-Type-Options", "nosniff");
+    return res.status(403).type("text/plain").end("Forbidden");
   });
 
   // 2. Inbound messages
   app.post("/webhook/whatsapp", async (req, res) => {
     if (!verifySignature(req)) return res.sendStatus(403);
+    // Act only on the bytes the signature covers, not on whatever a body
+    // parser placed in req.body.
+    let body;
+    try {
+      body = JSON.parse(req.rawBody.toString("utf8"));
+    } catch {
+      return res.sendStatus(400);
+    }
     res.sendStatus(200); // ack fast so Meta doesn't retry
 
     try {
-      const value = req.body?.entry?.[0]?.changes?.[0]?.value;
+      const value = body?.entry?.[0]?.changes?.[0]?.value;
       const msg = value?.messages?.[0];
       if (!msg || msg.type !== "text") return; // ignore statuses / non-text
       if (alreadyProcessed(msg.id)) return;
@@ -115,9 +159,16 @@ function registerWhatsApp(app, store) {
       const text = msg.text?.body;
       if (!from || !text) return;
 
-      const reply = await generateReply(store, `wa_${from}`, text);
+      // A verified signature means Meta sent it, so the sender number is
+      // genuine; otherwise the sender field is caller-controlled.
+      const clientKey = WHATSAPP_APP_SECRET ? `wa:${from}` : socketClientKey(req);
+      const reply = await generateReply(threads, String(from), text, { clientKey });
       await sendWhatsAppText(from, reply);
     } catch (err) {
+      if (err instanceof BudgetExceededError || err instanceof MessageTooLongError) {
+        console.warn(`WhatsApp message not answered: ${err.message}`);
+        return;
+      }
       console.error("WhatsApp handler error:", err);
     }
   });
