@@ -6,7 +6,11 @@
 // read any digits of the phone on file. They pass when every well-formed
 // ID gets the same success body with no phone digits, the text is sent
 // only for a client the CRM actually returned with a phone, and verify-otp
-// uses one failure body for every wrong code.
+// uses one failure body for every wrong code. A run of wrong codes longer
+// than a short per-id lock, and the next code request after that run, must
+// also stay the same for an id the CRM has a phone for, an id it returns
+// with no phone, and an id it does not have. Only the id with a phone gets
+// the lockout alert text.
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -308,6 +312,85 @@ async function shutdown(started) {
 }
 
 const [knownId, unknownId, noPhoneId] = validIds(3);
+
+// Long enough to pass a short per-id lock. Equality is the assertion, not a
+// particular status on a particular try.
+const WRONG_GUESSES = 12;
+
+test("repeated wrong codes do not reveal which national ids belong to clients", { timeout: 30000 }, async () => {
+  let started;
+  try {
+    started = await boot("apiKey", knownId, noPhoneId);
+    const { appPort, portal, crm } = started;
+    const ids = [
+      ["client", knownId],
+      ["unknown", unknownId],
+      ["no-phone", noPhoneId],
+    ];
+    const failures = [];
+    const describe = (res) => `${res.status} ${JSON.stringify(res.body)}`;
+
+    const opened = [];
+    for (const [label, id] of ids) {
+      opened.push([label, await post(appPort, "/api/auth/request-otp", { id_number: id })]);
+    }
+    for (const [label, res] of opened.slice(1)) {
+      if (res.status !== opened[0][1].status || JSON.stringify(res.body) !== JSON.stringify(opened[0][1].body)) {
+        failures.push(`request-otp distinguished ${opened[0][0]} (${describe(opened[0][1])}) from ${label} (${describe(res)})`);
+      }
+    }
+
+    const ready = await waitFor(() => {
+      const sawClient = crm.requests.some((r) => r.method === "GET" && r.url === `/api/clients/${knownId}` && r.status === 200);
+      const sawUnknown = crm.requests.some((r) => r.method === "GET" && r.url === `/api/clients/${unknownId}` && r.status === 404);
+      const sawNoPhone = crm.requests.some((r) => r.method === "GET" && r.url === `/api/clients/${noPhoneId}` && r.status === 200);
+      return sawClient && sawUnknown && sawNoPhone && portal.stdout().includes(CUSTOMER_E164);
+    }, 3000);
+    if (!ready) {
+      assert.fail(`CRM lookup or login text did not finish\n${portal.stderr()}\n${portal.stdout()}`);
+    }
+
+    const wrong = "000000";
+    for (let n = 0; n < WRONG_GUESSES; n++) {
+      const round = [];
+      for (const [label, id] of ids) {
+        round.push([label, await post(appPort, "/api/auth/verify-otp", { id_number: id, otp: wrong })]);
+      }
+      for (const [label, res] of round.slice(1)) {
+        if (res.status !== round[0][1].status || JSON.stringify(res.body) !== JSON.stringify(round[0][1].body)) {
+          failures.push(
+            `verify-otp guess ${n + 1} distinguished ${round[0][0]} (${describe(round[0][1])}) from ${label} (${describe(res)})`
+          );
+        }
+      }
+    }
+
+    const again = [];
+    for (const [label, id] of ids) {
+      again.push([label, await post(appPort, "/api/auth/request-otp", { id_number: id })]);
+    }
+    for (const [label, res] of again.slice(1)) {
+      if (res.status !== again[0][1].status || JSON.stringify(res.body) !== JSON.stringify(again[0][1].body)) {
+        failures.push(
+          `a later code request distinguished ${again[0][0]} (${describe(again[0][1])}) from ${label} (${describe(res)})`
+        );
+      }
+    }
+
+    const dests = smsDestinations(portal.stdout());
+    if (dests.some((d) => d !== CUSTOMER_E164)) {
+      failures.push(`a text was sent to a number that is not the phone on the client record (${dests.join(", ")})`);
+    }
+    const lockAlerts = [...portal.stdout().matchAll(/\[SMS-DEV\] To: (\+\d+) \| [^\d\n]*$/gm)].map((m) => m[1]);
+    if (lockAlerts.join(", ") !== CUSTOMER_E164) {
+      failures.push(`expected one lockout alert to the client phone, got [${lockAlerts.join(", ")}]`);
+    }
+
+    assert.deepEqual(failures, []);
+  } finally {
+    await shutdown(started);
+  }
+});
 
 for (const mode of ["apiKey", "oauth"]) {
   test(`unauthenticated portal login does not reveal CRM clients (${mode})`, { timeout: 30000 }, async () => {

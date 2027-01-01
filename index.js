@@ -94,6 +94,8 @@ function formatPhoneIL(phone) {
 /* ========================
    OTP & SESSION STORES (in-memory)
    ======================== */
+// One record per accepted code request, whether or not the CRM has the client;
+// otp stays null until a code is actually sent.
 const otpStore     = new Map(); // idNumber -> { otp, expires, phone, clientName, clientData }
 const sessionStore = new Map(); // token    -> { idNumber, expires, clientName, clientData }
 const rateMap      = new Map(); // idNumber -> [timestamps]
@@ -313,7 +315,7 @@ async function lookupRoetoClient(idNumber, signal) {
    POST /api/auth/request-otp
    Body: { id_number: "123456789" }
    ======================== */
-async function issueOtp(idNumber) {
+async function issueOtp(idNumber, record) {
   let phone, clientName, clientData;
 
   // A code goes only to the phone on a CRM record, or to DEV_TEST_PHONE in an
@@ -332,8 +334,10 @@ async function issueOtp(idNumber) {
     return;
   }
 
+  // A newer request, a lock or expiry may have replaced this record during the lookup.
+  if (otpStore.get(idNumber) !== record || Date.now() > record.expires) return;
   const otp = genOTP();
-  otpStore.set(idNumber, { otp, expires: Date.now() + OTP_TTL_MS, phone, clientName, clientData });
+  Object.assign(record, { otp, phone, clientName, clientData });
 
   await sendSMS(phone, `קרן קרן פיננסים | קוד כניסה לפורטל: ${otp} (בתוקף ${OTP_TTL_MS / 60000} דקות)`);
 }
@@ -351,9 +355,13 @@ app.post('/api/auth/request-otp', (req, res) => {
 
   // The response must not depend on whether (or how quickly) the CRM finds a
   // client, so it is sent before the lookup and is identical for every valid ID.
+  // The record is created for every valid ID too, so wrong guesses are counted
+  // and lock the ID the same way whether or not a code is ever sent.
+  const record = { otp: null, expires: Date.now() + OTP_TTL_MS, phone: null, clientName: null, clientData: null };
+  otpStore.set(raw, record);
   res.json({ ok: true });
 
-  issueOtp(raw).catch(err => console.error('request-otp:', err.message));
+  issueOtp(raw, record).catch(err => console.error('request-otp:', err.message));
 });
 
 /* ========================
@@ -368,26 +376,29 @@ app.post('/api/auth/verify-otp', (req, res) => {
 
   // Everything from the lock check to deleting the code runs synchronously, so
   // concurrent guesses cannot all pass the lock check before one is counted.
+  // One answer for a locked ID and a missing, expired or wrong code, so a guess
+  // learns nothing, including whether the ID belongs to a client.
   if (isVerifyLocked(raw)) {
     otpStore.delete(raw);
-    return res.status(429).json({ ok: false, error: 'ניסיונות רבים מדי. נסי שוב בעוד 15 דקות.' });
+    return res.status(401).json(OTP_REJECTED);
   }
 
   const record = otpStore.get(raw);
   if (record && Date.now() > record.expires) otpStore.delete(raw);
-  // One answer for a missing, expired or wrong code, so a guess learns nothing.
   if (!record || Date.now() > record.expires) return res.status(401).json(OTP_REJECTED);
 
-  if (!otpMatches(record.otp, otp)) {
+  const matches = otpMatches(record.otp || '', otp);
+  if (!record.otp || !matches) {
     const fails = recentFailures(raw);
     fails.push(Date.now());
     failMap.set(raw, fails);
     if (fails.length >= OTP_MAX_MISSES) {
       otpStore.delete(raw);
       console.warn(`verify-otp: ID ${raw.slice(-3).padStart(9, '*')} locked after ${fails.length} wrong codes`);
-      sendSMS(record.phone, 'קרן קרן פיננסים | זוהו מספר ניסיונות כניסה שגויים לפורטל עם תעודת הזהות שלך. הכניסה נחסמה זמנית. אם לא את/ה ניסית להיכנס, פני אלינו.')
-        .catch(err => console.error('verify-otp alert:', err.message));
-      return res.status(429).json({ ok: false, error: 'ניסיונות רבים מדי. נסי שוב בעוד 15 דקות.' });
+      if (record.phone) {
+        sendSMS(record.phone, 'קרן קרן פיננסים | זוהו מספר ניסיונות כניסה שגויים לפורטל עם תעודת הזהות שלך. הכניסה נחסמה זמנית. אם לא את/ה ניסית להיכנס, פני אלינו.')
+          .catch(err => console.error('verify-otp alert:', err.message));
+      }
     }
     return res.status(401).json(OTP_REJECTED);
   }
